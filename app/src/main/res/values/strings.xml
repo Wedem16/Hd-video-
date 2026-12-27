@@ -1,0 +1,13 @@
+<resources>
+    <string name="app_name">Luma4K</string>
+    <string name="notification_channel_name">Video Processing</string>
+    <string name="notification_channel_description">Shows live progress while upscaling and smoothing videos on your device.</string>
+    <string name="action_cancel">Cancel</string>
+    <string name="cd_app_logo">Luma4K app emblem</string>
+    <string name="cd_hero_visual">Video enhancement clarity comparison artwork</string>
+    <string name="cd_diagnostics_button">Device diagnostics and licenses</string>
+    <string name="cd_close_dialog">Close</string>
+    <string name="cd_video_thumbnail">Selected video thumbnail</string>
+    <string name="cd_original_preview">Original 3-second video preview</string>
+    <string name="cd_enhanced_preview">Enhanced 3-second video preview</string>
+</resources>

@@ -1,0 +1,6 @@
+{
+  "name": "Luma4K",
+  "description": "Offline on-device video upscaler and frame smoother with Fast Mode (Media3 + OpenGL ES shaders) and AI Mode readiness.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
