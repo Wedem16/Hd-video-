@@ -8,32 +8,42 @@ import android.media.MediaCodecList
 import android.os.Build
 import android.os.Environment
 import android.os.StatFs
+import com.example.logging.AppLogger
 import com.example.model.DeviceCapabilities
 import com.example.model.EncoderCapability
 import com.example.model.ResolutionTier
 import com.example.model.VideoCodecPreference
 
 /**
- * Probes device hardware encoding capabilities (H.265 / H.264 up to 4K),
- * Vulkan compute availability, available storage, and RAM class.
+ * Probes device hardware encoding capabilities for H.265, H.264, Dolby Vision, AV1, and VP9,
+ * plus 10-bit HDR editing, Vulkan compute, available storage, and RAM class.
  */
 object DeviceCapabilityInspector {
 
+    private const val TAG = "Capabilities"
+
     fun inspect(context: Context): DeviceCapabilities {
-        val hevc = findBestEncoder(VideoCodecPreference.HEVC)
-        val avc = findBestEncoder(VideoCodecPreference.AVC)
+        val encoders = linkedMapOf<VideoCodecPreference, EncoderCapability>()
+        for (codec in VideoCodecPreference.entries) {
+            findBestEncoder(codec)?.let { encoders[codec] = it }
+        }
 
         val preferredCodec = when {
-            hevc != null && hevc.isHardwareAccelerated && hevc.supports1080p -> VideoCodecPreference.HEVC
-            avc != null -> VideoCodecPreference.AVC
-            else -> VideoCodecPreference.HEVC
+            encoders[VideoCodecPreference.HEVC]?.let { it.isHardwareAccelerated && it.supports1080p } == true ->
+                VideoCodecPreference.HEVC
+            encoders.containsKey(VideoCodecPreference.AVC) -> VideoCodecPreference.AVC
+            else -> encoders.keys.firstOrNull() ?: VideoCodecPreference.HEVC
         }
 
         val maxSupportedTier = when {
-            hevc?.supports4k == true || avc?.supports4k == true -> ResolutionTier.P2160
-            hevc?.supports2k == true || avc?.supports2k == true -> ResolutionTier.P1440
+            encoders.values.any { it.supports4k } -> ResolutionTier.P2160
+            encoders.values.any { it.supports2k } -> ResolutionTier.P1440
             else -> ResolutionTier.P1080
         }
+
+        val hdrEditingSupported = encoders.values.any { it.supports10BitHdr } &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+        val dvSupported = encoders.containsKey(VideoCodecPreference.DOLBY_VISION)
 
         val (vulkanSupported, vulkanLabel) = detectVulkan(context)
         val (availableBytes, totalBytes) = readStorageBytes(context)
@@ -41,11 +51,17 @@ object DeviceCapabilityInspector {
         val memoryClassMb = activityManager?.memoryClass ?: 192
         val isLowRam = activityManager?.isLowRamDevice ?: false
 
+        AppLogger.info(
+            TAG,
+            "Encoders: ${encoders.entries.joinToString { "${it.key.shortLabel}(${if (it.value.supports4k) "4K" else if (it.value.supports2k) "2K" else "1080p"}${if (it.value.supports10BitHdr) "/10b" else ""})" }} | HDR=$hdrEditingSupported DV=$dvSupported Vulkan=$vulkanLabel"
+        )
+
         return DeviceCapabilities(
-            hevcEncoder = hevc,
-            avcEncoder = avc,
+            encoders = encoders,
             preferredCodec = preferredCodec,
             maxSupportedTier = maxSupportedTier,
+            hdrEditingSupported = hdrEditingSupported,
+            dolbyVisionEncodeSupported = dvSupported,
             vulkanSupported = vulkanSupported,
             vulkanVersionLabel = vulkanLabel,
             availableStorageBytes = availableBytes,
@@ -72,12 +88,8 @@ object DeviceCapabilityInspector {
         val hasLevel = pm.hasSystemFeature(PackageManager.FEATURE_VULKAN_HARDWARE_LEVEL)
         if (!hasLevel) return Pair(false, "Not supported")
 
-        val versionFeature = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-            pm.systemAvailableFeatures.firstOrNull {
-                it.name == PackageManager.FEATURE_VULKAN_HARDWARE_VERSION
-            }
-        } else {
-            null
+        val versionFeature = pm.systemAvailableFeatures.firstOrNull {
+            it.name == PackageManager.FEATURE_VULKAN_HARDWARE_VERSION
         }
         val versionInt = versionFeature?.version ?: 0
         val label = if (versionInt > 0) {
@@ -98,13 +110,14 @@ object DeviceCapabilityInspector {
             }
             if (candidates.isEmpty()) return null
 
-            // Prefer hardware-accelerated encoders with highest supported resolution
             val evaluated = candidates.mapNotNull { info ->
-                val caps = try {
-                    info.getCapabilitiesForType(codec.mimeType).videoCapabilities
+                val codecCaps = try {
+                    info.getCapabilitiesForType(codec.mimeType)
                 } catch (_: Exception) {
                     null
                 } ?: return@mapNotNull null
+
+                val videoCaps = codecCaps.videoCapabilities ?: return@mapNotNull null
 
                 val isHw = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     info.isHardwareAccelerated
@@ -113,15 +126,16 @@ object DeviceCapabilityInspector {
                     !lower.startsWith("omx.google.") && !lower.contains("sw")
                 }
 
-                val supports1080 = supportsBox(caps, 1920, 1080)
-                val supports2k = supportsBox(caps, 2560, 1440)
-                val supports4k = supportsBox(caps, 3840, 2160)
-                val maxW = caps.supportedWidths.upper
-                val maxH = caps.supportedHeights.upper
+                val supports10BitHdr = detect10BitHdrSupport(codec, codecCaps)
+                val supports1080 = supportsBox(videoCaps, 1920, 1080)
+                val supports2k = supportsBox(videoCaps, 2560, 1440)
+                val supports4k = supportsBox(videoCaps, 3840, 2160)
+                val maxW = videoCaps.supportedWidths.upper
+                val maxH = videoCaps.supportedHeights.upper
                 val supports60AtMax = when {
-                    supports4k -> safeAreSizeAndRateSupported(caps, 3840, 2160, 60.0)
-                    supports2k -> safeAreSizeAndRateSupported(caps, 2560, 1440, 60.0)
-                    supports1080 -> safeAreSizeAndRateSupported(caps, 1920, 1080, 60.0)
+                    supports4k -> safeAreSizeAndRateSupported(videoCaps, 3840, 2160, 60.0)
+                    supports2k -> safeAreSizeAndRateSupported(videoCaps, 2560, 1440, 60.0)
+                    supports1080 -> safeAreSizeAndRateSupported(videoCaps, 1920, 1080, 60.0)
                     else -> false
                 }
 
@@ -133,6 +147,7 @@ object DeviceCapabilityInspector {
                     supports2k = supports2k,
                     supports4k = supports4k,
                     supports60fpsAtMax = supports60AtMax,
+                    supports10BitHdr = supports10BitHdr,
                     maxWidth = maxW,
                     maxHeight = maxH
                 )
@@ -142,6 +157,7 @@ object DeviceCapabilityInspector {
                 compareBy<EncoderCapability>(
                     { it.isHardwareAccelerated },
                     { it.supports4k },
+                    { it.supports10BitHdr },
                     { it.supports2k },
                     { it.supports1080p },
                     { it.maxWidth.toLong() * it.maxHeight.toLong() }
@@ -149,6 +165,34 @@ object DeviceCapabilityInspector {
             )
         } catch (_: Exception) {
             null
+        }
+    }
+
+    private fun detect10BitHdrSupport(
+        codec: VideoCodecPreference,
+        caps: MediaCodecInfo.CodecCapabilities
+    ): Boolean {
+        val profiles = caps.profileLevels?.map { it.profile } ?: return false
+        return when (codec) {
+            VideoCodecPreference.HEVC -> profiles.any {
+                it == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10 ||
+                    it == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10 ||
+                    it == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10Plus
+            }
+            VideoCodecPreference.DOLBY_VISION -> profiles.isNotEmpty()
+            VideoCodecPreference.AV1 -> profiles.any {
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && (
+                    it == MediaCodecInfo.CodecProfileLevel.AV1ProfileMain10 ||
+                        it == MediaCodecInfo.CodecProfileLevel.AV1ProfileMain10HDR10 ||
+                        it == MediaCodecInfo.CodecProfileLevel.AV1ProfileMain10HDR10Plus
+                    )
+            }
+            VideoCodecPreference.VP9 -> profiles.any {
+                it == MediaCodecInfo.CodecProfileLevel.VP9Profile2 ||
+                    it == MediaCodecInfo.CodecProfileLevel.VP9Profile2HDR ||
+                    it == MediaCodecInfo.CodecProfileLevel.VP9Profile2HDR10Plus
+            }
+            VideoCodecPreference.AVC -> false
         }
     }
 

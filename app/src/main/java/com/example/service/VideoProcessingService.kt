@@ -19,10 +19,13 @@ import com.example.engine.ChunkPlanner
 import com.example.engine.DeviceCapabilityInspector
 import com.example.engine.FastModeEngine
 import com.example.engine.MediaStoreExporter
+import com.example.engine.OnlineEnhancementEngine
+import com.example.logging.AppLogger
 import com.example.model.CompletedStats
 import com.example.model.EnhancementConfig
+import com.example.model.OnlineServerConfig
 import com.example.model.ProcessingJobState
-import com.example.model.ProcessingStage
+import com.example.model.ProcessingMode
 import com.example.model.VideoMetadata
 import com.example.ui.FormatUtils
 import kotlinx.coroutines.CancellationException
@@ -34,16 +37,12 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import java.io.File
 
-/**
- * Foreground service executing chunked Fast Mode video upscaling in the background.
- * Supports Android 15+ mediaProcessing FGS type, timeout handling, WakeLock safety,
- * live notification updates with ETA, and a working Cancel notification action.
- */
 class VideoProcessingService : Service() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var activeJob: Job? = null
-    private var engine = FastModeEngine()
+    private val fastEngine = FastModeEngine()
+    private val onlineEngine = OnlineEnhancementEngine()
     private var wakeLock: PowerManager.WakeLock? = null
     private lateinit var notificationManager: NotificationManager
     private var workDir: File? = null
@@ -60,21 +59,19 @@ class VideoProcessingService : Service() {
                 cancelProcessing()
                 return START_NOT_STICKY
             }
-
             ACTION_START -> {
                 val request = ProcessingJobBus.pendingRequest
                 if (request == null) {
                     stopSelf()
                     return START_NOT_STICKY
                 }
-                startProcessing(request.metadata, request.config)
+                startProcessing(request.metadata, request.config, request.onlineServerConfig)
             }
         }
         return START_NOT_STICKY
     }
 
     override fun onTimeout(startId: Int, fgsType: Int) {
-        // Required for Android 15+ mediaProcessing foreground service safety
         cancelProcessing(
             errorTitle = "Processing paused by system",
             errorMessage = "Android stopped the background job after reaching the media processing time limit."
@@ -85,18 +82,23 @@ class VideoProcessingService : Service() {
 
     override fun onDestroy() {
         activeJob?.cancel()
-        engine.cancelActive()
+        fastEngine.cancelActive()
+        onlineEngine.cancel()
         releaseWakeLock()
         cleanupWorkDir()
         serviceScope.cancel()
         super.onDestroy()
     }
 
-    private fun startProcessing(metadata: VideoMetadata, config: EnhancementConfig) {
+    private fun startProcessing(
+        metadata: VideoMetadata,
+        config: EnhancementConfig,
+        onlineConfig: OnlineServerConfig
+    ) {
         if (activeJob?.isActive == true) return
 
         val initialNotification = buildNotification(
-            title = "Preparing ${config.resolutionTier.label} export",
+            title = "Preparing ${config.resolutionTier.label} (${config.mode.label})",
             content = metadata.displayName,
             progress = 0,
             indeterminate = true
@@ -113,33 +115,29 @@ class VideoProcessingService : Service() {
             try {
                 val capabilities = DeviceCapabilityInspector.inspect(applicationContext)
                 var lastNotifUpdateMs = 0L
+                var effectiveMode = config.mode
 
-                val result = engine.processFullVideo(
-                    context = applicationContext,
-                    metadata = metadata,
-                    config = config,
-                    capabilities = capabilities,
-                    workDir = jobWorkDir,
-                    outputFile = finalTempFile
-                ) { progress ->
+                val onProgressUpdate: (com.example.engine.EngineProgress) -> Unit = { progress ->
                     val elapsedMs = SystemClock.elapsedRealtime() - startTime
                     val etaMs = ChunkPlanner.estimateRemainingMs(progress.overallPercent, elapsedMs)
-                    val state = ProcessingJobState.Processing(
-                        progressPercent = progress.overallPercent,
-                        currentChunk = progress.currentChunk,
-                        totalChunks = progress.totalChunks,
-                        stage = progress.stage,
-                        elapsedMs = elapsedMs,
-                        estimatedRemainingMs = etaMs,
-                        activeCodec = progress.activeCodec
+                    ProcessingJobBus.publish(
+                        ProcessingJobState.Processing(
+                            progressPercent = progress.overallPercent,
+                            currentChunk = progress.currentChunk,
+                            totalChunks = progress.totalChunks,
+                            stage = progress.stage,
+                            elapsedMs = elapsedMs,
+                            estimatedRemainingMs = etaMs,
+                            activeCodec = progress.activeCodec,
+                            activeMode = effectiveMode
+                        )
                     )
-                    ProcessingJobBus.publish(state)
 
                     val now = SystemClock.elapsedRealtime()
                     if (now - lastNotifUpdateMs >= 500L || progress.overallPercent >= 100) {
                         lastNotifUpdateMs = now
                         val etaText = etaMs?.let { " · ETA ${FormatUtils.formatDurationShort(it)}" } ?: ""
-                        val chunkText = if (progress.totalChunks > 1) {
+                        val detail = if (progress.totalChunks > 1) {
                             "Chunk ${progress.currentChunk}/${progress.totalChunks}"
                         } else {
                             progress.stage.label
@@ -147,8 +145,8 @@ class VideoProcessingService : Service() {
                         notificationManager.notify(
                             NOTIFICATION_ID,
                             buildNotification(
-                                title = "Upscaling to ${config.resolutionTier.label} (${progress.overallPercent}%)",
-                                content = "$chunkText · ${progress.activeCodec.shortLabel}$etaText",
+                                title = "${effectiveMode.label} ${config.resolutionTier.label} (${progress.overallPercent}%)",
+                                content = "$detail · ${progress.activeCodec.shortLabel}$etaText",
                                 progress = progress.overallPercent,
                                 indeterminate = false
                             )
@@ -156,7 +154,48 @@ class VideoProcessingService : Service() {
                     }
                 }
 
-                // Save finished video into Gallery with atomic IS_PENDING commit
+                val result = if (config.mode == ProcessingMode.ONLINE && onlineConfig.isConfigured) {
+                    try {
+                        AppLogger.info(TAG, "Starting Online Cloud enhancement via ${onlineConfig.serverUrl}")
+                        onlineEngine.enhanceViaCloud(
+                            context = applicationContext,
+                            metadata = metadata,
+                            config = config,
+                            serverConfig = onlineConfig,
+                            outputFile = finalTempFile,
+                            onProgress = onProgressUpdate
+                        )
+                    } catch (cloudErr: Exception) {
+                        if (cloudErr is CancellationException) throw cloudErr
+                        AppLogger.warn(TAG, "Online mode failed (${cloudErr.message}) — falling back to Offline GPU engine")
+                        effectiveMode = ProcessingMode.OFFLINE
+                        if (finalTempFile.exists()) finalTempFile.delete()
+                        fastEngine.processFullVideo(
+                            context = applicationContext,
+                            metadata = metadata,
+                            config = config.copy(mode = ProcessingMode.OFFLINE),
+                            capabilities = capabilities,
+                            workDir = jobWorkDir,
+                            outputFile = finalTempFile,
+                            onProgress = onProgressUpdate
+                        )
+                    }
+                } else {
+                    if (config.mode == ProcessingMode.ONLINE) {
+                        AppLogger.warn(TAG, "Online server not configured — using Offline GPU engine")
+                        effectiveMode = ProcessingMode.OFFLINE
+                    }
+                    fastEngine.processFullVideo(
+                        context = applicationContext,
+                        metadata = metadata,
+                        config = config,
+                        capabilities = capabilities,
+                        workDir = jobWorkDir,
+                        outputFile = finalTempFile,
+                        onProgress = onProgressUpdate
+                    )
+                }
+
                 val elapsedBeforeSave = SystemClock.elapsedRealtime() - startTime
                 ProcessingJobBus.publish(
                     ProcessingJobState.SavingToGallery(
@@ -174,38 +213,49 @@ class VideoProcessingService : Service() {
                     )
                 )
 
+                val roundedFps = kotlin.math.round(result.outputFps).toInt().coerceAtLeast(1)
                 val saveResult = MediaStoreExporter.saveVideoToGallery(
                     context = applicationContext,
                     sourceFile = result.outputFile,
                     originalName = metadata.displayName,
                     resolutionLabel = config.resolutionTier.label,
-                    fps = result.outputFps
+                    fps = roundedFps
                 ).getOrThrow()
 
                 val totalElapsedMs = SystemClock.elapsedRealtime() - startTime
-                val completedStats = CompletedStats(
-                    outputUriString = saveResult.uri.toString(),
-                    outputDisplayName = saveResult.displayName,
-                    relativeGalleryPath = saveResult.relativePath,
-                    outputWidth = result.outputWidth,
-                    outputHeight = result.outputHeight,
-                    outputFps = result.outputFps,
-                    codecUsed = result.codecUsed,
-                    outputFileSizeBytes = saveResult.fileSizeBytes,
-                    elapsedMs = totalElapsedMs,
-                    audioPreserved = result.audioPreserved,
-                    chunksProcessed = result.chunksProcessed
+                AppLogger.success(TAG, "Saved to Gallery: ${saveResult.relativePath}/${saveResult.displayName}")
+
+                ProcessingJobBus.publish(
+                    ProcessingJobState.Completed(
+                        CompletedStats(
+                            outputUriString = saveResult.uri.toString(),
+                            outputDisplayName = saveResult.displayName,
+                            relativeGalleryPath = saveResult.relativePath,
+                            outputWidth = result.outputWidth,
+                            outputHeight = result.outputHeight,
+                            outputFps = result.outputFps,
+                            outputBitrateBps = result.outputBitrateBps,
+                            codecUsed = result.codecUsed,
+                            hdrLabel = result.hdrLabel,
+                            modeUsed = effectiveMode,
+                            outputFileSizeBytes = saveResult.fileSizeBytes,
+                            elapsedMs = totalElapsedMs,
+                            audioPreserved = result.audioPreserved,
+                            chunksProcessed = result.chunksProcessed
+                        )
+                    )
                 )
-                ProcessingJobBus.publish(ProcessingJobState.Completed(completedStats))
                 postCompletionNotification(
                     title = "Video enhanced & saved",
-                    content = "${result.outputWidth}×${result.outputHeight} · ${result.outputFps} fps · ${saveResult.relativePath}"
+                    content = "${result.outputWidth}×${result.outputHeight} · ${FormatUtils.formatFps(result.outputFps)} · ${result.hdrLabel}"
                 )
             } catch (_: CancellationException) {
+                AppLogger.warn(TAG, "Job cancelled by user")
                 ProcessingJobBus.publish(ProcessingJobState.Cancelled)
             } catch (e: Exception) {
+                AppLogger.error(TAG, "Enhancement job failed", e)
                 val msg = e.localizedMessage?.takeIf { it.isNotBlank() }
-                    ?: "Hardware encoder failed to process this video. Try 1080p or H.264."
+                    ?: "Hardware encoder failed to process this video. Check Logs for details."
                 ProcessingJobBus.publish(
                     ProcessingJobState.Error(
                         title = "Enhancement failed",
@@ -213,10 +263,7 @@ class VideoProcessingService : Service() {
                         recoverable = true
                     )
                 )
-                postCompletionNotification(
-                    title = "Video enhancement failed",
-                    content = msg
-                )
+                postCompletionNotification("Video enhancement failed", msg)
             } finally {
                 ProcessingJobBus.pendingRequest = null
                 releaseWakeLock()
@@ -228,11 +275,13 @@ class VideoProcessingService : Service() {
     }
 
     private fun cancelProcessing(errorTitle: String? = null, errorMessage: String? = null) {
-        engine.cancelActive()
+        fastEngine.cancelActive()
+        onlineEngine.cancel()
         activeJob?.cancel()
         activeJob = null
         ProcessingJobBus.pendingRequest = null
         if (errorTitle != null && errorMessage != null) {
+            AppLogger.error(TAG, "$errorTitle: $errorMessage")
             ProcessingJobBus.publish(ProcessingJobState.Error(errorTitle, errorMessage))
         } else {
             ProcessingJobBus.publish(ProcessingJobState.Cancelled)
@@ -250,11 +299,8 @@ class VideoProcessingService : Service() {
             } else {
                 0
             }
-            if (type != 0) {
-                startForeground(NOTIFICATION_ID, notification, type)
-            } else {
-                startForeground(NOTIFICATION_ID, notification)
-            }
+            if (type != 0) startForeground(NOTIFICATION_ID, notification, type)
+            else startForeground(NOTIFICATION_ID, notification)
         } else {
             startForeground(NOTIFICATION_ID, notification)
         }
@@ -269,17 +315,13 @@ class VideoProcessingService : Service() {
             val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
             wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Luma4K::ProcessingWakeLock").apply {
                 setReferenceCounted(false)
-                acquire(30L * 60L * 1000L) // 30-minute safety timeout
+                acquire(30L * 60L * 1000L)
             }
         }
     }
 
     private fun releaseWakeLock() {
-        runCatching {
-            wakeLock?.let {
-                if (it.isHeld) it.release()
-            }
-        }
+        runCatching { wakeLock?.let { if (it.isHeld) it.release() } }
         wakeLock = null
     }
 
@@ -306,26 +348,20 @@ class VideoProcessingService : Service() {
         progress: Int,
         indeterminate: Boolean
     ): Notification {
-        val openIntent = Intent(this, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-        }
         val openPending = PendingIntent.getActivity(
             this,
             0,
-            openIntent,
+            Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-
-        val cancelIntent = Intent(this, VideoProcessingService::class.java).apply {
-            action = ACTION_CANCEL
-        }
         val cancelPending = PendingIntent.getService(
             this,
             1,
-            cancelIntent,
+            Intent(this, VideoProcessingService::class.java).apply { action = ACTION_CANCEL },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_sys_upload)
             .setContentTitle(title)
@@ -340,49 +376,48 @@ class VideoProcessingService : Service() {
     }
 
     private fun postCompletionNotification(title: String, content: String) {
-        val openIntent = Intent(this, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-        }
         val openPending = PendingIntent.getActivity(
             this,
             2,
-            openIntent,
+            Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-        val notification = NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.stat_sys_upload_done)
-            .setContentTitle(title)
-            .setContentText(content)
-            .setContentIntent(openPending)
-            .setAutoCancel(true)
-            .build()
-        notificationManager.notify(COMPLETION_NOTIFICATION_ID, notification)
+        notificationManager.notify(
+            COMPLETION_NOTIFICATION_ID,
+            NotificationCompat.Builder(this, CHANNEL_ID)
+                .setSmallIcon(android.R.drawable.stat_sys_upload_done)
+                .setContentTitle(title)
+                .setContentText(content)
+                .setContentIntent(openPending)
+                .setAutoCancel(true)
+                .build()
+        )
     }
 
     companion object {
+        private const val TAG = "Service"
         private const val CHANNEL_ID = "luma4k_processing"
         private const val NOTIFICATION_ID = 4101
         private const val COMPLETION_NOTIFICATION_ID = 4102
         const val ACTION_START = "com.example.action.START_PROCESSING"
         const val ACTION_CANCEL = "com.example.action.CANCEL_PROCESSING"
 
-        fun start(context: Context, metadata: VideoMetadata, config: EnhancementConfig) {
-            ProcessingJobBus.pendingRequest = PendingProcessingRequest(metadata, config)
-            val intent = Intent(context, VideoProcessingService::class.java).apply {
-                action = ACTION_START
-            }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
-            }
+        fun start(
+            context: Context,
+            metadata: VideoMetadata,
+            config: EnhancementConfig,
+            onlineConfig: OnlineServerConfig
+        ) {
+            ProcessingJobBus.pendingRequest = PendingProcessingRequest(metadata, config, onlineConfig)
+            val intent = Intent(context, VideoProcessingService::class.java).apply { action = ACTION_START }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) context.startForegroundService(intent)
+            else context.startService(intent)
         }
 
         fun cancel(context: Context) {
-            val intent = Intent(context, VideoProcessingService::class.java).apply {
-                action = ACTION_CANCEL
-            }
-            context.startService(intent)
+            context.startService(Intent(context, VideoProcessingService::class.java).apply { action = ACTION_CANCEL })
         }
     }
 }

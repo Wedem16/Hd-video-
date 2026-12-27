@@ -1,8 +1,12 @@
 package com.example
 
 import com.example.engine.ChunkPlanner
+import com.example.logging.AppLogger
+import com.example.logging.LogLevel
 import com.example.model.DeviceCapabilities
 import com.example.model.EncoderCapability
+import com.example.model.OutputDimensions
+import com.example.model.QualityPreset
 import com.example.model.ResolutionTier
 import com.example.model.TargetFrameRate
 import com.example.model.VideoCodecPreference
@@ -38,9 +42,13 @@ class ChunkPlannerUnitTest {
         hevc4k: Boolean = false,
         hevc2k: Boolean = true,
         avc4k: Boolean = false,
-        avc2k: Boolean = true
+        avc2k: Boolean = true,
+        dolbyVision4k: Boolean = false,
+        av1Available: Boolean = false,
+        vp9Available: Boolean = false
     ): DeviceCapabilities {
-        val hevc = EncoderCapability(
+        val encoders = mutableMapOf<VideoCodecPreference, EncoderCapability>()
+        encoders[VideoCodecPreference.HEVC] = EncoderCapability(
             codec = VideoCodecPreference.HEVC,
             encoderName = "c2.android.hevc.encoder",
             isHardwareAccelerated = true,
@@ -48,10 +56,11 @@ class ChunkPlannerUnitTest {
             supports2k = hevc2k,
             supports4k = hevc4k,
             supports60fpsAtMax = false,
+            supports10BitHdr = hevc4k,
             maxWidth = if (hevc4k) 3840 else 2560,
             maxHeight = if (hevc4k) 2160 else 1440
         )
-        val avc = EncoderCapability(
+        encoders[VideoCodecPreference.AVC] = EncoderCapability(
             codec = VideoCodecPreference.AVC,
             encoderName = "c2.android.avc.encoder",
             isHardwareAccelerated = true,
@@ -59,14 +68,60 @@ class ChunkPlannerUnitTest {
             supports2k = avc2k,
             supports4k = avc4k,
             supports60fpsAtMax = true,
+            supports10BitHdr = false,
             maxWidth = if (avc4k) 3840 else 2560,
             maxHeight = if (avc4k) 2160 else 1440
         )
+        if (dolbyVision4k) {
+            encoders[VideoCodecPreference.DOLBY_VISION] = EncoderCapability(
+                codec = VideoCodecPreference.DOLBY_VISION,
+                encoderName = "c2.vendor.dv.encoder",
+                isHardwareAccelerated = true,
+                supports1080p = true,
+                supports2k = true,
+                supports4k = true,
+                supports60fpsAtMax = true,
+                supports10BitHdr = true,
+                maxWidth = 3840,
+                maxHeight = 2160
+            )
+        }
+        if (av1Available) {
+            encoders[VideoCodecPreference.AV1] = EncoderCapability(
+                codec = VideoCodecPreference.AV1,
+                encoderName = "c2.android.av1.encoder",
+                isHardwareAccelerated = true,
+                supports1080p = true,
+                supports2k = true,
+                supports4k = true,
+                supports60fpsAtMax = false,
+                supports10BitHdr = true,
+                maxWidth = 3840,
+                maxHeight = 2160
+            )
+        }
+        if (vp9Available) {
+            encoders[VideoCodecPreference.VP9] = EncoderCapability(
+                codec = VideoCodecPreference.VP9,
+                encoderName = "c2.android.vp9.encoder",
+                isHardwareAccelerated = true,
+                supports1080p = true,
+                supports2k = true,
+                supports4k = false,
+                supports60fpsAtMax = false,
+                supports10BitHdr = true,
+                maxWidth = 2560,
+                maxHeight = 1440
+            )
+        }
+
+        val has4k = hevc4k || avc4k || dolbyVision4k || av1Available
         return DeviceCapabilities(
-            hevcEncoder = hevc,
-            avcEncoder = avc,
+            encoders = encoders,
             preferredCodec = VideoCodecPreference.HEVC,
-            maxSupportedTier = if (hevc4k || avc4k) ResolutionTier.P2160 else ResolutionTier.P1440,
+            maxSupportedTier = if (has4k) ResolutionTier.P2160 else ResolutionTier.P1440,
+            hdrEditingSupported = has4k,
+            dolbyVisionEncodeSupported = dolbyVision4k,
             vulkanSupported = true,
             vulkanVersionLabel = "Vulkan 1.3",
             availableStorageBytes = 5_000_000_000L,
@@ -132,10 +187,43 @@ class ChunkPlannerUnitTest {
     }
 
     @Test
+    fun `codec fallback picks HEVC when Dolby Vision and AV1 are unavailable`() {
+        val caps = sampleCapabilities(hevc4k = true, avc4k = true, dolbyVision4k = false, av1Available = false)
+        assertEquals(
+            VideoCodecPreference.HEVC,
+            ChunkPlanner.resolveCodecForTier(caps, ResolutionTier.P2160, VideoCodecPreference.DOLBY_VISION)
+        )
+        assertEquals(
+            VideoCodecPreference.HEVC,
+            ChunkPlanner.resolveCodecForTier(caps, ResolutionTier.P2160, VideoCodecPreference.AV1)
+        )
+        assertEquals(
+            VideoCodecPreference.HEVC,
+            ChunkPlanner.resolveCodecForTier(caps, ResolutionTier.P2160, VideoCodecPreference.VP9)
+        )
+    }
+
+    @Test
     fun `resolution falls back to 2K when 4K is unsupported`() {
         val caps = sampleCapabilities(hevc4k = false, avc4k = false, hevc2k = true)
         val resolved = ChunkPlanner.resolveHighestSupportedTier(caps, ResolutionTier.P2160)
         assertEquals(ResolutionTier.P1440, resolved)
+    }
+
+    @Test
+    fun `quality presets strictly increase target bitrate`() {
+        val dims = OutputDimensions(1920, 1080)
+        val standard = ChunkPlanner.estimateVideoBitrateBps(dims, 60, VideoCodecPreference.HEVC, QualityPreset.STANDARD)
+        val high = ChunkPlanner.estimateVideoBitrateBps(dims, 60, VideoCodecPreference.HEVC, QualityPreset.HIGH)
+        val master = ChunkPlanner.estimateVideoBitrateBps(dims, 60, VideoCodecPreference.HEVC, QualityPreset.MASTER)
+        assertTrue(high > standard)
+        assertTrue(master > high)
+    }
+
+    @Test
+    fun `computeFrameIntervalUs matches expected cadence for 60 and 120 fps`() {
+        assertEquals(16_667L, ChunkPlanner.computeFrameIntervalUs(60))
+        assertEquals(8_333L, ChunkPlanner.computeFrameIntervalUs(120))
     }
 
     @Test
@@ -153,6 +241,29 @@ class ChunkPlannerUnitTest {
     }
 
     @Test
+    fun `master quality preset requires more free storage than standard`() {
+        val metadata = sampleMetadata(durationMs = 60_000L)
+        val standard = ChunkPlanner.checkStorage(
+            metadata = metadata,
+            tier = ResolutionTier.P1080,
+            targetFrameRate = TargetFrameRate.FPS_60,
+            codec = VideoCodecPreference.HEVC,
+            availableFreeBytes = 5_000_000_000L,
+            qualityPreset = QualityPreset.STANDARD
+        )
+        val master = ChunkPlanner.checkStorage(
+            metadata = metadata,
+            tier = ResolutionTier.P1080,
+            targetFrameRate = TargetFrameRate.FPS_60,
+            codec = VideoCodecPreference.HEVC,
+            availableFreeBytes = 5_000_000_000L,
+            qualityPreset = QualityPreset.MASTER
+        )
+        assertTrue(master.estimatedOutputBytes > standard.estimatedOutputBytes)
+        assertTrue(master.requiredFreeBytes > standard.requiredFreeBytes)
+    }
+
+    @Test
     fun `eta returns null early and sensible estimate mid-run`() {
         assertNull(ChunkPlanner.estimateRemainingMs(progressPercent = 1, elapsedMs = 2_000L))
         val eta = ChunkPlanner.estimateRemainingMs(progressPercent = 50, elapsedMs = 10_000L)
@@ -164,4 +275,27 @@ class ChunkPlannerUnitTest {
         assertEquals(0L, ChunkPlanner.clampPreviewStartMs(5_000L, 2_000L))
         assertEquals(7_000L, ChunkPlanner.clampPreviewStartMs(99_000L, 10_000L))
     }
+
+    @Test
+    fun `AppLogger records filters exports and clears entries`() {
+        AppLogger.clear()
+        AppLogger.info("Test", "Info entry")
+        AppLogger.warn("Test", "Warn entry")
+        AppLogger.error("Test", "Error entry")
+        assertEquals(3, AppLogger.entries.value.size)
+
+        val errorsExport = AppLogger.exportPlainText(LogLevel.ERROR)
+        assertTrue(errorsExport.contains("Error entry"))
+        assertFalse(errorsExport.contains("Warn entry"))
+        assertFalse(errorsExport.contains("Info entry"))
+
+        val allExport = AppLogger.exportPlainText(null)
+        assertTrue(allExport.contains("Info entry"))
+        assertTrue(allExport.contains("Warn entry"))
+        assertTrue(allExport.contains("Error entry"))
+
+        AppLogger.clear()
+        assertTrue(AppLogger.entries.value.isEmpty())
+    }
 }
+

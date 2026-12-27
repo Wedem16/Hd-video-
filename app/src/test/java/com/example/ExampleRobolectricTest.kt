@@ -55,6 +55,7 @@ class ExampleRobolectricTest {
             }
         }
         composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("open_logs_button").assertIsDisplayed()
         composeTestRule.onNodeWithTag("open_diagnostics_button").assertIsDisplayed()
         composeTestRule.onNodeWithTag("pick_video_button").performScrollTo().assertIsDisplayed()
     }

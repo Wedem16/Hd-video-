@@ -3,6 +3,7 @@ package com.example.engine
 import com.example.model.DeviceCapabilities
 import com.example.model.OutputDimensions
 import com.example.model.ProcessingChunk
+import com.example.model.QualityPreset
 import com.example.model.ResolutionTier
 import com.example.model.StorageCheckResult
 import com.example.model.TargetFrameRate
@@ -12,7 +13,8 @@ import kotlin.math.roundToInt
 
 /**
  * Pure, testable math helpers for aspect-ratio-safe upscaling, chunking,
- * codec fallback selection, bitrate estimation, storage safety, and ETA calculation.
+ * codec fallback selection (HEVC/AVC/Dolby Vision/AV1/VP9), bitrate quality presets,
+ * storage safety, frame-rate interval calculation, and ETA estimation.
  */
 object ChunkPlanner {
 
@@ -22,11 +24,6 @@ object ChunkPlanner {
     const val STORAGE_SAFETY_MULTIPLIER = 1.5
     const val STORAGE_MIN_HEADROOM_BYTES = 200L * 1024L * 1024L // 200 MB
 
-    /**
-     * Calculates output dimensions matching [tier] while preserving exact aspect ratio.
-     * Results are rounded to even integers (multiple of 2) for hardware H.265/H.264 encoders.
-     * Never upscales beyond the tier's bounding box; preserves orientation (portrait/landscape).
-     */
     fun computeOutputDimensions(
         sourceWidth: Int,
         sourceHeight: Int,
@@ -59,10 +56,11 @@ object ChunkPlanner {
         return rounded.coerceAtLeast(2)
     }
 
-    /**
-     * Splits [durationMs] into sequential chunks so memory and temp encoder buffers stay bounded.
-     * Short videos (<= chunkDurationMs) are processed as a single chunk.
-     */
+    fun computeFrameIntervalUs(targetFps: Int): Long {
+        val safeFps = targetFps.coerceIn(1, 240)
+        return (1_000_000.0 / safeFps.toDouble()).roundToInt().toLong()
+    }
+
     fun buildChunks(
         durationMs: Long,
         isLowRamDevice: Boolean = false,
@@ -82,7 +80,6 @@ object ChunkPlanner {
         var index = 0
         while (cursor < safeDuration) {
             val end = (cursor + chunkSize).coerceAtMost(safeDuration)
-            // Merge a tiny trailing remainder (< 2.5s) into the previous chunk
             if (safeDuration - end in 1L..2_499L && chunks.isNotEmpty()) {
                 chunks.add(ProcessingChunk(index = index, startMs = cursor, endMs = safeDuration))
                 break
@@ -96,48 +93,52 @@ object ChunkPlanner {
     }
 
     /**
-     * Estimates a visually crisp hardware video bitrate (in bps) based on output pixels, fps, and codec.
+     * Computes high-visual-quality hardware video bitrate using resolution, fps, codec efficiency,
+     * and the user's selected [qualityPreset].
      */
     fun estimateVideoBitrateBps(
         dimensions: OutputDimensions,
         fps: Int,
-        codec: VideoCodecPreference
+        codec: VideoCodecPreference,
+        qualityPreset: QualityPreset = QualityPreset.HIGH
     ): Int {
         val baseBpsPerPixelPerFrame = when (codec) {
-            VideoCodecPreference.HEVC -> 0.068
-            VideoCodecPreference.AVC -> 0.105
+            VideoCodecPreference.AV1 -> 0.056
+            VideoCodecPreference.VP9 -> 0.070
+            VideoCodecPreference.HEVC -> 0.076
+            VideoCodecPreference.DOLBY_VISION -> 0.092
+            VideoCodecPreference.AVC -> 0.125
         }
-        val clampedFps = fps.coerceIn(15, 60)
-        val raw = dimensions.pixelCount * clampedFps * baseBpsPerPixelPerFrame
+        val clampedFps = fps.coerceIn(15, 120)
+        val raw = dimensions.pixelCount * clampedFps * baseBpsPerPixelPerFrame * qualityPreset.bitrateMultiplier
         val minBps = when (codec) {
-            VideoCodecPreference.HEVC -> 4_000_000
-            VideoCodecPreference.AVC -> 6_000_000
+            VideoCodecPreference.AVC -> (8_000_000 * qualityPreset.bitrateMultiplier).roundToInt()
+            else -> (5_500_000 * qualityPreset.bitrateMultiplier).roundToInt()
         }
-        val maxBps = when (codec) {
-            VideoCodecPreference.HEVC -> 45_000_000
-            VideoCodecPreference.AVC -> 65_000_000
+        val maxBps = when (qualityPreset) {
+            QualityPreset.STANDARD -> 45_000_000
+            QualityPreset.HIGH -> 75_000_000
+            QualityPreset.MASTER -> 110_000_000
         }
         return raw.roundToInt().coerceIn(minBps, maxBps)
     }
 
     fun resolveEffectiveFps(sourceFps: Float, target: TargetFrameRate): Int {
-        return target.fps ?: sourceFps.roundToInt().coerceIn(15, 60)
+        return target.fps ?: sourceFps.roundToInt().coerceIn(15, 120)
     }
 
-    /**
-     * Evaluates whether the device has enough free storage for temp chunks + final MP4 output.
-     */
     fun checkStorage(
         metadata: VideoMetadata,
         tier: ResolutionTier,
         targetFrameRate: TargetFrameRate,
         codec: VideoCodecPreference,
-        availableFreeBytes: Long
+        availableFreeBytes: Long,
+        qualityPreset: QualityPreset = QualityPreset.HIGH
     ): StorageCheckResult {
         val dims = computeOutputDimensions(metadata.displayWidth, metadata.displayHeight, tier)
         val fps = resolveEffectiveFps(metadata.frameRate, targetFrameRate)
-        val videoBps = estimateVideoBitrateBps(dims, fps, codec).toLong()
-        val audioBps = if (metadata.hasAudio) 192_000L else 0L
+        val videoBps = estimateVideoBitrateBps(dims, fps, codec, qualityPreset).toLong()
+        val audioBps = if (metadata.hasAudio) 256_000L else 0L
         val durationSec = (metadata.durationMs / 1000.0).coerceAtLeast(1.0)
         val estimatedOutputBytes = ((videoBps + audioBps) / 8.0 * durationSec).toLong()
             .coerceAtLeast(1_048_576L)
@@ -153,8 +154,7 @@ object ChunkPlanner {
     }
 
     /**
-     * Picks the best supported codec for [tier]: respects [requested] if supported,
-     * otherwise falls back to the alternate hardware codec (H.265 <-> H.264).
+     * Picks the best supported codec for [tier] along a quality-preserving fallback chain.
      */
     fun resolveCodecForTier(
         capabilities: DeviceCapabilities,
@@ -162,17 +162,16 @@ object ChunkPlanner {
         requested: VideoCodecPreference
     ): VideoCodecPreference {
         if (capabilities.supports(tier, requested)) return requested
-        val fallback = if (requested == VideoCodecPreference.HEVC) {
-            VideoCodecPreference.AVC
-        } else {
-            VideoCodecPreference.HEVC
-        }
-        return if (capabilities.supports(tier, fallback)) fallback else requested
+        val fallbackOrder = listOf(
+            VideoCodecPreference.HEVC,
+            VideoCodecPreference.AVC,
+            VideoCodecPreference.VP9,
+            VideoCodecPreference.AV1,
+            VideoCodecPreference.DOLBY_VISION
+        )
+        return fallbackOrder.firstOrNull { capabilities.supports(tier, it) } ?: requested
     }
 
-    /**
-     * Returns the highest resolution tier the device can actually encode.
-     */
     fun resolveHighestSupportedTier(
         capabilities: DeviceCapabilities,
         preferred: ResolutionTier
@@ -183,10 +182,6 @@ object ChunkPlanner {
             ?: ResolutionTier.P1080
     }
 
-    /**
-     * Estimates remaining time in milliseconds from progress percentage and elapsed time.
-     * Returns null before progress reaches 3% so the UI avoids noisy early spikes.
-     */
     fun estimateRemainingMs(progressPercent: Int, elapsedMs: Long): Long? {
         if (progressPercent < 3 || elapsedMs < 800L) return null
         if (progressPercent >= 100) return 0L

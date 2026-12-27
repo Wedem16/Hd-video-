@@ -117,8 +117,13 @@ fun CompletedResultCard(
                     },
                     accent = true
                 )
-                StatRow("Frame Rate", "${stats.outputFps} fps")
-                StatRow("Codec", stats.codecUsed.label)
+                StatRow("Frame Rate", FormatUtils.formatFps(stats.outputFps))
+                StatRow(
+                    "Bitrate",
+                    if (stats.outputBitrateBps > 0L) "${stats.outputBitrateBps / 1_000_000L}.${(stats.outputBitrateBps / 100_000L) % 10L} Mbps" else "Auto"
+                )
+                StatRow("Codec / HDR", "${stats.codecUsed.shortLabel} · ${stats.hdrLabel}")
+                StatRow("Engine", stats.modeUsed.label)
                 StatRow("File Size", FormatUtils.formatBytes(stats.outputFileSizeBytes))
                 StatRow("Audio", if (stats.audioPreserved) "Original synced" else "No audio track")
                 StatRow("Time Taken", FormatUtils.formatDurationShort(stats.elapsedMs))

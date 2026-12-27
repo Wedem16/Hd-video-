@@ -21,9 +21,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Cloud
+import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.HighQuality
-import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.SdStorage
 import androidx.compose.material.icons.filled.VideoLibrary
 import androidx.compose.material.icons.filled.WarningAmber
@@ -38,6 +39,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -64,6 +66,7 @@ import com.example.ui.theme.StatusWarning
 @Composable
 fun DeviceReadinessStrip(
     capabilities: DeviceCapabilities?,
+    isOnline: Boolean,
     modifier: Modifier = Modifier
 ) {
     Surface(
@@ -84,7 +87,7 @@ fun DeviceReadinessStrip(
                     color = MaterialTheme.colorScheme.primary
                 )
                 Text(
-                    text = "Inspecting hardware encoders & Vulkan…",
+                    text = "Inspecting codecs, Dolby Vision, HDR & network…",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -93,39 +96,39 @@ fun DeviceReadinessStrip(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 12.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    .padding(horizontal = 10.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 ReadinessChip(
                     icon = Icons.Filled.HighQuality,
-                    label = "Max Encode",
+                    label = "Max",
                     value = capabilities.maxSupportedTier.label,
                     accent = if (capabilities.maxSupportedTier.ordinal == 2) StatusReady else MaterialTheme.colorScheme.primary,
                     modifier = Modifier.weight(1f)
                 )
                 ReadinessChip(
                     icon = Icons.Filled.Bolt,
-                    label = "Codec",
-                    value = capabilities.preferredCodec.shortLabel,
-                    accent = MaterialTheme.colorScheme.primary,
+                    label = "HDR/DV",
+                    value = when {
+                        capabilities.dolbyVisionEncodeSupported -> "DV HW"
+                        capabilities.hdrEditingSupported -> "HDR10"
+                        else -> "SDR"
+                    },
+                    accent = if (capabilities.hdrEditingSupported || capabilities.dolbyVisionEncodeSupported) StatusReady else StatusWarning,
                     modifier = Modifier.weight(1f)
                 )
                 ReadinessChip(
-                    icon = Icons.Filled.Memory,
-                    label = "Vulkan",
-                    value = if (capabilities.vulkanSupported) "Ready" else "Off",
-                    accent = if (capabilities.vulkanSupported) StatusReady else StatusWarning,
+                    icon = if (isOnline) Icons.Filled.Cloud else Icons.Filled.CloudOff,
+                    label = "Mode",
+                    value = if (isOnline) "Online" else "Offline",
+                    accent = if (isOnline) StatusReady else MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.weight(1f)
                 )
                 ReadinessChip(
                     icon = Icons.Filled.SdStorage,
                     label = "Free",
                     value = FormatUtils.formatBytes(capabilities.availableStorageBytes),
-                    accent = if (capabilities.availableStorageBytes > 1024L * 1024L * 1024L) {
-                        StatusReady
-                    } else {
-                        StatusWarning
-                    },
+                    accent = if (capabilities.availableStorageBytes > 1024L * 1024L * 1024L) StatusReady else StatusWarning,
                     modifier = Modifier.weight(1f)
                 )
             }
@@ -152,12 +155,7 @@ private fun ReadinessChip(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                tint = accent,
-                modifier = Modifier.size(13.dp)
-            )
+            Icon(imageVector = icon, contentDescription = null, tint = accent, modifier = Modifier.size(12.dp))
             Text(
                 text = label,
                 style = MaterialTheme.typography.labelSmall,
@@ -185,9 +183,7 @@ fun EmptyVideoPickerHero(
 ) {
     val previewPainter = if (LocalInspectionMode.current) {
         painterResource(R.drawable.img_studio_hero_1798366687738)
-    } else {
-        null
-    }
+    } else null
 
     Card(
         modifier = modifier
@@ -241,7 +237,7 @@ fun EmptyVideoPickerHero(
                             .background(MaterialTheme.colorScheme.primary)
                     )
                     Text(
-                        text = "100% ON-DEVICE",
+                        text = "OFFLINE + ONLINE CLOUD",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.primary
                     )
@@ -255,12 +251,12 @@ fun EmptyVideoPickerHero(
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Text(
-                    text = "Sharper 4K. Smoother motion.",
+                    text = "Sharper 4K. Real 60/120 fps. HDR.",
                     style = MaterialTheme.typography.headlineMedium,
                     color = MaterialTheme.colorScheme.onSurface
                 )
                 Text(
-                    text = "Pick any clip from your gallery to upscale up to 4K with edge-preserving denoise, anti-halo sharpening, and hardware H.265/H.264 encoding — zero uploads, audio kept in sync.",
+                    text = "Upscale offline with multi-scale CAS sharpening, bilateral denoise, Dolby Vision / HDR10 / H.265 / AV1 / VP9, and real frame-rate synthesis — or connect Online Cloud AI for even higher quality.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -276,17 +272,8 @@ fun EmptyVideoPickerHero(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            Icon(
-                                imageVector = Icons.Filled.WarningAmber,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.error,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Text(
-                                text = errorMessage,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.error
-                            )
+                            Icon(Icons.Filled.WarningAmber, contentDescription = null, tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(18.dp))
+                            Text(errorMessage, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
                         }
                     }
                 }
@@ -315,11 +302,7 @@ fun EmptyVideoPickerHero(
                         Spacer(modifier = Modifier.width(10.dp))
                         Text("Reading video…", style = MaterialTheme.typography.labelLarge)
                     } else {
-                        Icon(
-                            imageVector = Icons.Filled.VideoLibrary,
-                            contentDescription = null,
-                            modifier = Modifier.size(20.dp)
-                        )
+                        Icon(Icons.Filled.VideoLibrary, contentDescription = null, modifier = Modifier.size(20.dp))
                         Spacer(modifier = Modifier.width(10.dp))
                         Text("Pick Video from Gallery", style = MaterialTheme.typography.labelLarge)
                     }
@@ -331,9 +314,9 @@ fun EmptyVideoPickerHero(
                         .padding(top = 4.dp),
                     horizontalArrangement = Arrangement.SpaceEvenly
                 ) {
-                    FeaturePill("1080p / 2K / 4K")
-                    FeaturePill("30 & 60 fps")
-                    FeaturePill("H.265 / H.264")
+                    FeaturePill("Dolby Vision / HDR10")
+                    FeaturePill("30 / 60 / 120 fps")
+                    FeaturePill("AV1 / H.265 / VP9")
                 }
             }
         }
@@ -342,21 +325,9 @@ fun EmptyVideoPickerHero(
 
 @Composable
 private fun FeaturePill(text: String) {
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(4.dp)
-    ) {
-        Icon(
-            imageVector = Icons.Filled.CheckCircle,
-            contentDescription = null,
-            tint = MaterialTheme.colorScheme.primary,
-            modifier = Modifier.size(13.dp)
-        )
-        Text(
-            text = text,
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+        Icon(Icons.Filled.CheckCircle, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(12.dp))
+        Text(text, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 
@@ -396,19 +367,11 @@ fun SelectedVideoHeaderCard(
                         modifier = Modifier.fillMaxSize()
                     )
                 } else {
-                    Icon(
-                        imageVector = Icons.Filled.VideoLibrary,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(28.dp)
-                    )
+                    Icon(Icons.Filled.VideoLibrary, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(28.dp))
                 }
             }
 
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(
                     text = metadata.displayName,
                     style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
@@ -417,63 +380,43 @@ fun SelectedVideoHeaderCard(
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    text = "${metadata.displayWidth}×${metadata.displayHeight} · ${metadata.aspectRatioLabel} · ${FormatUtils.formatFps(metadata.frameRate)}",
+                    text = "${metadata.displayWidth}×${metadata.displayHeight} · ${FormatUtils.formatFps(metadata.frameRate)} · ${metadata.videoCodecLabel}",
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.primary,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Text(
-                        text = "${FormatUtils.formatDuration(metadata.durationMs)} · ${FormatUtils.formatBytes(metadata.fileSizeBytes)}",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(
+                                (if (metadata.isHdr) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
+                                    .copy(alpha = 0.16f)
+                            )
+                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                    ) {
+                        Text(
+                            text = "${metadata.hdrFormatLabel} · ${metadata.containerFormat}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (metadata.isHdr) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                     if (metadata.hasAudio) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(2.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.GraphicEq,
-                                contentDescription = null,
-                                tint = StatusReady,
-                                modifier = Modifier.size(12.dp)
-                            )
-                            Text(
-                                text = "Audio",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = StatusReady
-                            )
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Icon(Icons.Filled.GraphicEq, contentDescription = null, tint = StatusReady, modifier = Modifier.size(12.dp))
+                            Text("Audio", style = MaterialTheme.typography.labelSmall, color = StatusReady)
                         }
                     }
                 }
             }
 
             Column(horizontalAlignment = Alignment.End) {
-                IconButton(
-                    onClick = onClearVideo,
-                    modifier = Modifier.testTag("clear_video_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.Outlined.Close,
-                        contentDescription = "Remove selected video",
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(20.dp)
-                    )
+                IconButton(onClick = onClearVideo, modifier = Modifier.testTag("clear_video_button")) {
+                    Icon(Icons.Outlined.Close, contentDescription = "Remove selected video", tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(20.dp))
                 }
-                androidx.compose.material3.TextButton(
-                    onClick = onChangeVideo,
-                    modifier = Modifier.testTag("change_video_button")
-                ) {
-                    Text(
-                        text = "Swap",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.primary
-                    )
+                TextButton(onClick = onChangeVideo, modifier = Modifier.testTag("change_video_button")) {
+                    Text("Swap", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
                 }
             }
         }

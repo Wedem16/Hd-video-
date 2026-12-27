@@ -34,6 +34,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.outlined.ReceiptLong
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -64,10 +65,18 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import coil.compose.AsyncImage
 import com.example.R
+import com.example.model.HdrModePreference
+import com.example.model.OnlineServerConfig
 import com.example.model.ProcessingJobState
+import com.example.model.ProcessingMode
 import com.example.model.ProcessingStage
+import com.example.model.QualityPreset
+import com.example.model.ResolutionTier
+import com.example.model.TargetFrameRate
+import com.example.model.VideoCodecPreference
 import com.example.ui.theme.StatusError
 import com.example.ui.theme.StatusWarning
+import com.example.viewmodel.StudioUiState
 import com.example.viewmodel.UpscaleViewModel
 
 @Composable
@@ -78,28 +87,24 @@ fun LumaStudioApp(
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val jobState by viewModel.jobState.collectAsStateWithLifecycle()
     val modelSlots by viewModel.modelSlots.collectAsStateWithLifecycle()
+    val isOnline by viewModel.isDeviceOnline.collectAsStateWithLifecycle()
+    val onlineConfig by viewModel.onlineConfig.collectAsStateWithLifecycle()
+    val logs by viewModel.logs.collectAsStateWithLifecycle()
 
-    // Zero-permission Android Photo Picker (video only)
     val videoPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
     ) { uri ->
-        if (uri != null) {
-            viewModel.onVideoSelected(uri)
-        }
+        if (uri != null) viewModel.onVideoSelected(uri)
     }
 
-    // Android 13+ notification permission launcher before starting foreground service
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { _ ->
-        // Proceed with foreground processing even if notifications were denied
         viewModel.startFullUpscale()
     }
 
     val launchPickVideo = {
-        videoPickerLauncher.launch(
-            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)
-        )
+        videoPickerLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly))
     }
 
     val launchFullExport = {
@@ -108,17 +113,13 @@ fun LumaStudioApp(
                 context,
                 Manifest.permission.POST_NOTIFICATIONS
             ) == PackageManager.PERMISSION_GRANTED
-            if (granted) {
-                viewModel.startFullUpscale()
-            } else {
-                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-            }
+            if (granted) viewModel.startFullUpscale()
+            else notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         } else {
             viewModel.startFullUpscale()
         }
     }
 
-    // Full-screen side-by-side preview takes over when ready
     val previewState = jobState as? ProcessingJobState.ReadyForPreview
     val selectedVideo = uiState.selectedVideo
     if (previewState != null && selectedVideo != null) {
@@ -136,6 +137,7 @@ fun LumaStudioApp(
         contentWindowInsets = WindowInsets.safeDrawing,
         topBar = {
             StudioTopBar(
+                onOpenLogs = { viewModel.openLogs(true) },
                 onOpenDiagnostics = { viewModel.openDiagnostics(true) }
             )
         }
@@ -154,7 +156,10 @@ fun LumaStudioApp(
                     .padding(horizontal = 16.dp, vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
-                DeviceReadinessStrip(capabilities = uiState.capabilities)
+                DeviceReadinessStrip(
+                    capabilities = uiState.capabilities,
+                    isOnline = isOnline
+                )
 
                 AnimatedVisibility(visible = uiState.statusBanner != null) {
                     uiState.statusBanner?.let { message ->
@@ -171,28 +176,10 @@ fun LumaStudioApp(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
-                                Icon(
-                                    imageVector = Icons.Filled.Info,
-                                    contentDescription = null,
-                                    tint = StatusWarning,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Text(
-                                    text = message,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurface,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                IconButton(
-                                    onClick = viewModel::dismissBanner,
-                                    modifier = Modifier.testTag("dismiss_banner_button")
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Filled.Close,
-                                        contentDescription = "Dismiss message",
-                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.size(18.dp)
-                                    )
+                                Icon(Icons.Filled.Info, contentDescription = null, tint = StatusWarning, modifier = Modifier.size(18.dp))
+                                Text(message, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurface, modifier = Modifier.weight(1f))
+                                IconButton(onClick = viewModel::dismissBanner, modifier = Modifier.testTag("dismiss_banner_button")) {
+                                    Icon(Icons.Filled.Close, contentDescription = "Dismiss message", tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(18.dp))
                                 }
                             }
                         }
@@ -222,7 +209,7 @@ fun LumaStudioApp(
 
                         is ProcessingJobState.Processing -> {
                             ActiveProcessingCard(
-                                title = "Enhancing to ${uiState.config.resolutionTier.label}",
+                                title = "${activeJob.activeMode.label} → ${uiState.config.resolutionTier.label}",
                                 progressPercent = activeJob.progressPercent,
                                 currentChunk = activeJob.currentChunk,
                                 totalChunks = activeJob.totalChunks,
@@ -266,6 +253,7 @@ fun LumaStudioApp(
                             ErrorStateCard(
                                 title = activeJob.title,
                                 message = activeJob.message,
+                                onOpenLogs = { viewModel.openLogs(true) },
                                 onDismiss = viewModel::acknowledgeTerminalState
                             )
                         }
@@ -285,24 +273,23 @@ fun LumaStudioApp(
                                         horizontalArrangement = Arrangement.SpaceBetween,
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        Text(
-                                            text = "Processing cancelled. Temp files cleared.",
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
-                                        TextButton(onClick = viewModel::acknowledgeTerminalState) {
-                                            Text("OK")
-                                        }
+                                        Text("Processing cancelled. Temp files cleared.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        TextButton(onClick = viewModel::acknowledgeTerminalState) { Text("OK") }
                                     }
                                 }
                                 StudioWorkspaceContent(
                                     uiState = uiState,
+                                    onlineConfig = onlineConfig,
+                                    isDeviceOnline = isOnline,
                                     onPickVideo = launchPickVideo,
                                     onClearVideo = viewModel::clearVideoSelection,
                                     onSelectMode = viewModel::selectMode,
+                                    onOpenOnlineConfig = { viewModel.openOnlineConfig(true) },
                                     onSelectResolution = viewModel::selectResolution,
+                                    onSelectQualityPreset = viewModel::selectQualityPreset,
                                     onSelectFrameRate = viewModel::selectFrameRate,
                                     onSelectCodec = viewModel::selectCodec,
+                                    onSelectHdrMode = viewModel::selectHdrMode,
                                     onSharpenChange = viewModel::updateSharpen,
                                     onDenoiseChange = viewModel::updateDenoise,
                                     onPreviewStartChange = viewModel::updatePreviewStartMs,
@@ -315,12 +302,17 @@ fun LumaStudioApp(
                         else -> {
                             StudioWorkspaceContent(
                                 uiState = uiState,
+                                onlineConfig = onlineConfig,
+                                isDeviceOnline = isOnline,
                                 onPickVideo = launchPickVideo,
                                 onClearVideo = viewModel::clearVideoSelection,
                                 onSelectMode = viewModel::selectMode,
+                                onOpenOnlineConfig = { viewModel.openOnlineConfig(true) },
                                 onSelectResolution = viewModel::selectResolution,
+                                onSelectQualityPreset = viewModel::selectQualityPreset,
                                 onSelectFrameRate = viewModel::selectFrameRate,
                                 onSelectCodec = viewModel::selectCodec,
+                                onSelectHdrMode = viewModel::selectHdrMode,
                                 onSharpenChange = viewModel::updateSharpen,
                                 onDenoiseChange = viewModel::updateDenoise,
                                 onPreviewStartChange = viewModel::updatePreviewStartMs,
@@ -352,6 +344,26 @@ fun LumaStudioApp(
         )
     }
 
+    if (uiState.showLogsSheet) {
+        LogsBottomSheet(
+            logs = logs,
+            onClear = viewModel::clearLogs,
+            onDismiss = { viewModel.openLogs(false) }
+        )
+    }
+
+    if (uiState.showOnlineConfigSheet) {
+        OnlineConfigBottomSheet(
+            currentConfig = onlineConfig,
+            isDeviceOnline = isOnline,
+            testMessage = uiState.onlineTestMessage,
+            testInProgress = uiState.onlineTestInProgress,
+            onSave = viewModel::saveOnlineConfig,
+            onTestConnection = viewModel::testOnlineConnection,
+            onDismiss = { viewModel.openOnlineConfig(false) }
+        )
+    }
+
     if (uiState.showLicensesDialog) {
         LicensesDialog(onDismiss = { viewModel.openLicenses(false) })
     }
@@ -359,13 +371,18 @@ fun LumaStudioApp(
 
 @Composable
 private fun StudioWorkspaceContent(
-    uiState: com.example.viewmodel.StudioUiState,
+    uiState: StudioUiState,
+    onlineConfig: OnlineServerConfig,
+    isDeviceOnline: Boolean,
     onPickVideo: () -> Unit,
     onClearVideo: () -> Unit,
-    onSelectMode: (com.example.model.ProcessingMode) -> Unit,
-    onSelectResolution: (com.example.model.ResolutionTier) -> Unit,
-    onSelectFrameRate: (com.example.model.TargetFrameRate) -> Unit,
-    onSelectCodec: (com.example.model.VideoCodecPreference) -> Unit,
+    onSelectMode: (ProcessingMode) -> Unit,
+    onOpenOnlineConfig: () -> Unit,
+    onSelectResolution: (ResolutionTier) -> Unit,
+    onSelectQualityPreset: (QualityPreset) -> Unit,
+    onSelectFrameRate: (TargetFrameRate) -> Unit,
+    onSelectCodec: (VideoCodecPreference) -> Unit,
+    onSelectHdrMode: (HdrModePreference) -> Unit,
     onSharpenChange: (Float) -> Unit,
     onDenoiseChange: (Float) -> Unit,
     onPreviewStartChange: (Long) -> Unit,
@@ -391,13 +408,19 @@ private fun StudioWorkspaceContent(
                 metadata = video,
                 capabilities = uiState.capabilities,
                 config = uiState.config,
+                onlineConfig = onlineConfig,
+                isDeviceOnline = isDeviceOnline,
                 targetDimensions = uiState.targetDimensions,
+                estimatedBitrateBps = uiState.estimatedBitrateBps,
                 storageCheck = uiState.storageCheck,
                 chunkCount = uiState.activeChunkCount,
                 onSelectMode = onSelectMode,
+                onOpenOnlineConfig = onOpenOnlineConfig,
                 onSelectResolution = onSelectResolution,
+                onSelectQualityPreset = onSelectQualityPreset,
                 onSelectFrameRate = onSelectFrameRate,
                 onSelectCodec = onSelectCodec,
+                onSelectHdrMode = onSelectHdrMode,
                 onSharpenChange = onSharpenChange,
                 onDenoiseChange = onDenoiseChange,
                 onPreviewStartChange = onPreviewStartChange,
@@ -409,7 +432,10 @@ private fun StudioWorkspaceContent(
 }
 
 @Composable
-private fun StudioTopBar(onOpenDiagnostics: () -> Unit) {
+private fun StudioTopBar(
+    onOpenLogs: () -> Unit,
+    onOpenDiagnostics: () -> Unit
+) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -431,9 +457,7 @@ private fun StudioTopBar(onOpenDiagnostics: () -> Unit) {
             ) {
                 val previewLogo = if (LocalInspectionMode.current) {
                     painterResource(R.drawable.luma_app_icon_1798366689125)
-                } else {
-                    null
-                }
+                } else null
                 AsyncImage(
                     model = R.drawable.luma_app_icon_1798366689125,
                     contentDescription = stringResource(R.string.cd_app_logo),
@@ -450,22 +474,34 @@ private fun StudioTopBar(onOpenDiagnostics: () -> Unit) {
                     color = MaterialTheme.colorScheme.onSurface
                 )
                 Text(
-                    text = "Offline Video Enhancer",
+                    text = "Offline + Online Video Studio",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.primary
                 )
             }
         }
 
-        IconButton(
-            onClick = onOpenDiagnostics,
-            modifier = Modifier.testTag("open_diagnostics_button")
-        ) {
-            Icon(
-                imageVector = Icons.Outlined.Tune,
-                contentDescription = stringResource(R.string.cd_diagnostics_button),
-                tint = MaterialTheme.colorScheme.onSurface
-            )
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            IconButton(
+                onClick = onOpenLogs,
+                modifier = Modifier.testTag("open_logs_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.ReceiptLong,
+                    contentDescription = "Open processing logs",
+                    tint = MaterialTheme.colorScheme.onSurface
+                )
+            }
+            IconButton(
+                onClick = onOpenDiagnostics,
+                modifier = Modifier.testTag("open_diagnostics_button")
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.Tune,
+                    contentDescription = stringResource(R.string.cd_diagnostics_button),
+                    tint = MaterialTheme.colorScheme.onSurface
+                )
+            }
         }
     }
 }
@@ -474,6 +510,7 @@ private fun StudioTopBar(onOpenDiagnostics: () -> Unit) {
 private fun ErrorStateCard(
     title: String,
     message: String,
+    onOpenLogs: () -> Unit,
     onDismiss: () -> Unit
 ) {
     Card(
@@ -486,27 +523,32 @@ private fun ErrorStateCard(
             modifier = Modifier.padding(20.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Icon(Icons.Filled.ErrorOutline, contentDescription = null, tint = StatusError)
                 Text(title, style = MaterialTheme.typography.titleMedium, color = StatusError)
             }
             Text(message, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurface)
-            Button(
-                onClick = onDismiss,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(48.dp)
-                    .testTag("dismiss_error_button"),
-                shape = RoundedCornerShape(12.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
-                    contentColor = MaterialTheme.colorScheme.onSurface
-                )
-            ) {
-                Text("Back to Studio")
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                TextButton(
+                    onClick = onOpenLogs,
+                    modifier = Modifier.testTag("error_view_logs_button")
+                ) {
+                    Text("View Logs", color = MaterialTheme.colorScheme.primary)
+                }
+                Button(
+                    onClick = onDismiss,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("dismiss_error_button"),
+                    shape = RoundedCornerShape(12.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                        contentColor = MaterialTheme.colorScheme.onSurface
+                    )
+                ) {
+                    Text("Back to Studio")
+                }
             }
         }
     }

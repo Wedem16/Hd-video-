@@ -3,6 +3,7 @@ package com.example.ui
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -13,13 +14,15 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.AutoAwesome
-import androidx.compose.material.icons.filled.Bolt
+import androidx.compose.material.icons.filled.Cloud
 import androidx.compose.material.icons.filled.Compare
+import androidx.compose.material.icons.filled.OfflineBolt
 import androidx.compose.material.icons.filled.RocketLaunch
 import androidx.compose.material.icons.filled.SdStorage
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -32,6 +35,7 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -45,8 +49,11 @@ import androidx.compose.ui.unit.dp
 import com.example.engine.ChunkPlanner
 import com.example.model.DeviceCapabilities
 import com.example.model.EnhancementConfig
+import com.example.model.HdrModePreference
+import com.example.model.OnlineServerConfig
 import com.example.model.OutputDimensions
 import com.example.model.ProcessingMode
+import com.example.model.QualityPreset
 import com.example.model.ResolutionTier
 import com.example.model.StorageCheckResult
 import com.example.model.TargetFrameRate
@@ -54,6 +61,7 @@ import com.example.model.VideoCodecPreference
 import com.example.model.VideoMetadata
 import com.example.ui.theme.StatusReady
 import com.example.ui.theme.StatusWarning
+import com.example.ui.theme.StatusWarningContainer
 import kotlin.math.roundToInt
 
 @Composable
@@ -61,13 +69,19 @@ fun EnhancementConfigSection(
     metadata: VideoMetadata,
     capabilities: DeviceCapabilities?,
     config: EnhancementConfig,
+    onlineConfig: OnlineServerConfig,
+    isDeviceOnline: Boolean,
     targetDimensions: OutputDimensions?,
+    estimatedBitrateBps: Long,
     storageCheck: StorageCheckResult?,
     chunkCount: Int,
     onSelectMode: (ProcessingMode) -> Unit,
+    onOpenOnlineConfig: () -> Unit,
     onSelectResolution: (ResolutionTier) -> Unit,
+    onSelectQualityPreset: (QualityPreset) -> Unit,
     onSelectFrameRate: (TargetFrameRate) -> Unit,
     onSelectCodec: (VideoCodecPreference) -> Unit,
+    onSelectHdrMode: (HdrModePreference) -> Unit,
     onSharpenChange: (Float) -> Unit,
     onDenoiseChange: (Float) -> Unit,
     onPreviewStartChange: (Long) -> Unit,
@@ -79,40 +93,66 @@ fun EnhancementConfigSection(
         modifier = modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        // 1. Mode Switcher (Fast vs AI)
-        ConfigCard(title = "Processing Mode") {
+        // 1. Offline vs Online Mode Switcher
+        ConfigCard(title = "Processing Engine (Offline / Online)") {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 ModeOptionTile(
-                    title = "Fast Mode",
-                    subtitle = "GPU shaders · Active",
-                    icon = Icons.Filled.Bolt,
-                    selected = config.mode == ProcessingMode.FAST,
-                    badge = "READY",
+                    title = "Offline",
+                    subtitle = "On-device GPU · Fast",
+                    icon = Icons.Filled.OfflineBolt,
+                    selected = config.mode == ProcessingMode.OFFLINE,
+                    badge = "LOCAL",
                     badgeColor = StatusReady,
-                    onClick = { onSelectMode(ProcessingMode.FAST) },
+                    onClick = { onSelectMode(ProcessingMode.OFFLINE) },
                     modifier = Modifier
                         .weight(1f)
-                        .testTag("mode_fast_button")
+                        .testTag("mode_offline_button")
                 )
                 ModeOptionTile(
-                    title = "AI Mode",
-                    subtitle = if (capabilities?.vulkanSupported == false) {
-                        "No Vulkan · Fallback"
-                    } else {
-                        "Real-ESRGAN + RIFE"
+                    title = "Online Cloud",
+                    subtitle = "AI Super-Res · Best",
+                    icon = Icons.Filled.Cloud,
+                    selected = config.mode == ProcessingMode.ONLINE,
+                    badge = when {
+                        !isDeviceOnline -> "NO NET"
+                        onlineConfig.isConfigured -> "READY"
+                        else -> "SETUP"
                     },
-                    icon = Icons.Filled.AutoAwesome,
-                    selected = config.mode == ProcessingMode.AI,
-                    badge = if (capabilities?.vulkanSupported == false) "UNAVAIL" else "PHASE 2",
-                    badgeColor = StatusWarning,
-                    onClick = { onSelectMode(ProcessingMode.AI) },
+                    badgeColor = if (isDeviceOnline && onlineConfig.isConfigured) StatusReady else StatusWarning,
+                    onClick = { onSelectMode(ProcessingMode.ONLINE) },
                     modifier = Modifier
                         .weight(1f)
-                        .testTag("mode_ai_button")
+                        .testTag("mode_online_button")
                 )
+            }
+            if (config.mode == ProcessingMode.ONLINE) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = if (onlineConfig.isConfigured) {
+                            "Endpoint ready (auto fallback to Offline if offline)."
+                        } else {
+                            "Connect your GPU server for much sharper AI output."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(
+                        onClick = onOpenOnlineConfig,
+                        modifier = Modifier.testTag("open_online_config_button")
+                    ) {
+                        Icon(Icons.Filled.Settings, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(if (onlineConfig.isConfigured) "Edit" else "Setup Cloud")
+                    }
+                }
             }
         }
 
@@ -127,7 +167,6 @@ fun EnhancementConfigSection(
             ) {
                 ResolutionTier.entries.forEach { tier ->
                     val supported = capabilities?.supportsAnyCodec(tier) ?: true
-                    val selected = config.resolutionTier == tier
                     SelectableChipTile(
                         label = tier.label,
                         sublabel = if (supported) {
@@ -137,10 +176,8 @@ fun EnhancementConfigSection(
                                 tier
                             )
                             "${d.width}×${d.height}"
-                        } else {
-                            "Unsupported"
-                        },
-                        selected = selected,
+                        } else "Unsupported",
+                        selected = config.resolutionTier == tier,
                         enabled = supported,
                         onClick = { onSelectResolution(tier) },
                         modifier = Modifier
@@ -149,31 +186,48 @@ fun EnhancementConfigSection(
                     )
                 }
             }
-            if (capabilities != null && !capabilities.supportsAnyCodec(ResolutionTier.P2160)) {
-                Text(
-                    text = "This device's hardware encoder does not support 4K encoding. Choose ${capabilities.maxSupportedTier.label} or 1080p.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = StatusWarning
-                )
-            }
         }
 
-        // 3. Motion Smoothness (FPS)
-        ConfigCard(title = "Frame Rate (Smooth Motion)") {
+        // 3. Quality Preset (actually controls encoder bitrate!)
+        ConfigCard(
+            title = "Output Quality (Bitrate)",
+            trailing = if (estimatedBitrateBps > 0) "${estimatedBitrateBps / 1_000_000} Mbps" else null
+        ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
+                QualityPreset.entries.forEach { preset ->
+                    SelectableChipTile(
+                        label = preset.label,
+                        sublabel = "${preset.bitrateMultiplier}×",
+                        selected = config.qualityPreset == preset,
+                        enabled = true,
+                        onClick = { onSelectQualityPreset(preset) },
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("quality_${preset.name.lowercase()}_button")
+                    )
+                }
+            }
+        }
+
+        // 4. Frame Rate (REAL temporal frame interpolation!)
+        ConfigCard(title = "Frame Rate (Real Synthesis)") {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
                 TargetFrameRate.entries.forEach { fpsOption ->
-                    val selected = config.targetFrameRate == fpsOption
                     SelectableChipTile(
                         label = fpsOption.label,
                         sublabel = when (fpsOption) {
                             TargetFrameRate.ORIGINAL -> FormatUtils.formatFps(metadata.frameRate)
-                            TargetFrameRate.FPS_30 -> "Standard"
+                            TargetFrameRate.FPS_30 -> "Paced"
                             TargetFrameRate.FPS_60 -> "Smooth"
+                            TargetFrameRate.FPS_120 -> "Ultra"
                         },
-                        selected = selected,
+                        selected = config.targetFrameRate == fpsOption,
                         enabled = true,
                         onClick = { onSelectFrameRate(fpsOption) },
                         modifier = Modifier
@@ -183,61 +237,99 @@ fun EnhancementConfigSection(
                 }
             }
             Text(
-                text = "Fast Mode sets target encoding timing and frame pacing. AI Mode (Phase 2) adds RIFE optical-flow frame synthesis.",
+                text = "Offline uses GPU motion-adaptive frame interpolation to generate real intermediate frames. Online Cloud uses AI RIFE for even smoother motion.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
         }
 
-        // 4. Sharpening & Noise Reduction
-        ConfigCard(title = "Clarity & Cleanup Filters") {
+        // 5. Sharpening & Noise Reduction (resolution-adaptive multi-scale shader!)
+        ConfigCard(title = "Sharpening & Denoise (Adaptive GPU)") {
             SliderControlRow(
-                label = "Sharpening (Unsharp Mask)",
+                label = "Multi-Scale Sharpening (CAS)",
                 value = config.sharpenStrength,
                 onValueChange = onSharpenChange,
                 testTag = "sharpen_slider"
             )
             Spacer(modifier = Modifier.height(6.dp))
             SliderControlRow(
-                label = "Noise Reduction (Bilateral)",
+                label = "Dual-Ring Bilateral Denoise",
                 value = config.denoiseStrength,
                 onValueChange = onDenoiseChange,
                 testTag = "denoise_slider"
             )
+            Text(
+                text = "Kernel radius scales automatically for 720p, 1080p, 2K, and 4K with HDR-safe luminance weights.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
         }
 
-        // 5. Hardware Video Codec & Chunking Info
+        // 6. Video Format / Codec (H.265, H.264, Dolby Vision, AV1, VP9)
         ConfigCard(
-            title = "Hardware Encoder",
+            title = "Video Format / Codec",
             trailing = if (chunkCount > 1) "$chunkCount chunks" else "Single pass"
         ) {
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 VideoCodecPreference.entries.forEach { codec ->
                     val supported = capabilities?.supports(config.resolutionTier, codec) ?: true
-                    val selected = config.codecPreference == codec
-                    val subtitle = when {
-                        !supported -> "Unavailable"
-                        codec == VideoCodecPreference.HEVC -> "Smaller · Preferred"
-                        else -> "Max compatibility"
-                    }
                     SelectableChipTile(
-                        label = codec.label,
-                        sublabel = subtitle,
-                        selected = selected,
-                        enabled = supported,
+                        label = codec.shortLabel,
+                        sublabel = when {
+                            !supported -> "Fallback"
+                            codec == VideoCodecPreference.DOLBY_VISION -> "Cinema"
+                            codec == VideoCodecPreference.AV1 -> "Next-Gen"
+                            codec == VideoCodecPreference.HEVC -> "Preferred"
+                            codec == VideoCodecPreference.VP9 -> "Web"
+                            else -> "Compat"
+                        },
+                        selected = config.codecPreference == codec,
+                        enabled = true,
                         onClick = { onSelectCodec(codec) },
                         modifier = Modifier
-                            .weight(1f)
+                            .width(96.dp)
                             .testTag("codec_${codec.name.lowercase()}_button")
                     )
                 }
             }
         }
 
-        // 6. 3-second Sample Window Selector (only if video > 3.5s)
+        // 7. Dynamic Range / HDR (Auto, SDR, HDR10, HLG, Dolby Vision)
+        ConfigCard(title = "Dynamic Range / Dolby Vision") {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                HdrModePreference.entries.forEach { hdr ->
+                    SelectableChipTile(
+                        label = hdr.label,
+                        sublabel = when (hdr) {
+                            HdrModePreference.DOLBY_VISION ->
+                                if (capabilities?.dolbyVisionEncodeSupported == true) "HW Ready" else "→ HDR10"
+                            HdrModePreference.HDR10, HdrModePreference.HLG ->
+                                if (capabilities?.hdrEditingSupported == true) "10-bit" else "→ SDR"
+                            HdrModePreference.AUTO -> if (metadata.isHdr) "Keep HDR" else "SDR"
+                            HdrModePreference.SDR -> "8-bit"
+                        },
+                        selected = config.hdrMode == hdr,
+                        enabled = true,
+                        onClick = { onSelectHdrMode(hdr) },
+                        modifier = Modifier
+                            .width(108.dp)
+                            .testTag("hdr_${hdr.name.lowercase()}_button")
+                    )
+                }
+            }
+        }
+
+        // 8. 3-second Sample Window Selector
         if (metadata.durationMs > 3_500L) {
             val maxStart = (metadata.durationMs - ChunkPlanner.PREVIEW_DURATION_MS).coerceAtLeast(1L)
             ConfigCard(
@@ -262,12 +354,12 @@ fun EnhancementConfigSection(
             }
         }
 
-        // 7. Storage Safety Check Banner
+        // 9. Storage check
         if (storageCheck != null) {
             StorageCheckCard(storageCheck = storageCheck)
         }
 
-        // 8. Action Buttons: Preview 3s Sample + Upscale Video
+        // 10. Action buttons
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -280,28 +372,16 @@ fun EnhancementConfigSection(
                     .testTag("preview_sample_button"),
                 shape = RoundedCornerShape(16.dp),
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.7f)),
-                colors = ButtonDefaults.outlinedButtonColors(
-                    contentColor = MaterialTheme.colorScheme.primary
-                )
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.primary)
             ) {
-                Icon(
-                    imageVector = Icons.Filled.Compare,
-                    contentDescription = null,
-                    modifier = Modifier.size(18.dp)
-                )
+                Icon(Icons.Filled.Compare, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(modifier = Modifier.width(6.dp))
-                Text(
-                    text = "Preview 3s",
-                    style = MaterialTheme.typography.labelLarge,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
+                Text("Preview 3s", style = MaterialTheme.typography.labelLarge, maxLines = 1)
             }
 
-            val canStart = storageCheck?.hasEnoughSpace != false
             Button(
                 onClick = onStartUpscale,
-                enabled = canStart,
+                enabled = storageCheck?.hasEnoughSpace != false,
                 modifier = Modifier
                     .weight(1.35f)
                     .height(54.dp)
@@ -312,14 +392,10 @@ fun EnhancementConfigSection(
                     contentColor = MaterialTheme.colorScheme.onPrimary
                 )
             ) {
-                Icon(
-                    imageVector = Icons.Filled.RocketLaunch,
-                    contentDescription = null,
-                    modifier = Modifier.size(18.dp)
-                )
+                Icon(Icons.Filled.RocketLaunch, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(modifier = Modifier.width(6.dp))
                 Text(
-                    text = "Enhance to ${config.resolutionTier.label}",
+                    text = if (config.mode == ProcessingMode.ONLINE) "Cloud ${config.resolutionTier.label}" else "Enhance ${config.resolutionTier.label}",
                     style = MaterialTheme.typography.labelLarge,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
@@ -330,11 +406,7 @@ fun EnhancementConfigSection(
 }
 
 @Composable
-private fun ConfigCard(
-    title: String,
-    trailing: String? = null,
-    content: @Composable () -> Unit
-) {
+private fun ConfigCard(title: String, trailing: String? = null, content: @Composable () -> Unit) {
     Card(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(20.dp),
@@ -352,17 +424,9 @@ private fun ConfigCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    text = title,
-                    style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.onSurface
-                )
+                Text(title, style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onSurface)
                 if (trailing != null) {
-                    Text(
-                        text = trailing,
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.primary
-                    )
+                    Text(trailing, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
                 }
             }
             content()
@@ -381,25 +445,16 @@ private fun ModeOptionTile(
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val borderColor = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline
-    val bgColor = if (selected) {
-        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
-    } else {
-        MaterialTheme.colorScheme.surfaceContainerHigh
-    }
     Surface(
         modifier = modifier
             .minimumInteractiveComponentSize()
             .clip(RoundedCornerShape(14.dp))
             .clickable(onClick = onClick),
         shape = RoundedCornerShape(14.dp),
-        color = bgColor,
-        border = BorderStroke(1.dp, borderColor)
+        color = if (selected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f) else MaterialTheme.colorScheme.surfaceContainerHigh,
+        border = BorderStroke(1.dp, if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline)
     ) {
-        Column(
-            modifier = Modifier.padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
+        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -417,26 +472,11 @@ private fun ModeOptionTile(
                         .background(badgeColor.copy(alpha = 0.16f))
                         .padding(horizontal = 6.dp, vertical = 2.dp)
                 ) {
-                    Text(
-                        text = badge,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = badgeColor
-                    )
+                    Text(badge, style = MaterialTheme.typography.labelSmall, color = badgeColor)
                 }
             }
-            Text(
-                text = title,
-                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-                color = MaterialTheme.colorScheme.onSurface,
-                maxLines = 1
-            )
-            Text(
-                text = subtitle,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
+            Text(title, style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold), color = MaterialTheme.colorScheme.onSurface, maxLines = 1)
+            Text(subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     }
 }
@@ -460,7 +500,7 @@ private fun SelectableChipTile(
         selected -> MaterialTheme.colorScheme.primary
         else -> MaterialTheme.colorScheme.outline
     }
-    val contentAlpha = if (enabled) 1f else 0.42f
+    val alpha = if (enabled) 1f else 0.42f
 
     Surface(
         modifier = modifier
@@ -474,22 +514,21 @@ private fun SelectableChipTile(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 10.dp, vertical = 12.dp),
+                .padding(horizontal = 8.dp, vertical = 10.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(2.dp)
         ) {
             Text(
                 text = label,
                 style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-                color = (if (selected && enabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface)
-                    .copy(alpha = contentAlpha),
+                color = (if (selected && enabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface).copy(alpha = alpha),
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
             Text(
                 text = sublabel,
                 style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = contentAlpha),
+                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = alpha),
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
@@ -510,16 +549,8 @@ private fun SliderControlRow(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text(
-                text = label,
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurface
-            )
-            Text(
-                text = "${(value * 100).roundToInt()}%",
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.primary
-            )
+            Text(label, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurface)
+            Text("${(value * 100).roundToInt()}%", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
         }
         Slider(
             value = value,
@@ -540,11 +571,7 @@ private fun SliderControlRow(
 @Composable
 private fun StorageCheckCard(storageCheck: StorageCheckResult) {
     val accent = if (storageCheck.hasEnoughSpace) StatusReady else StatusWarning
-    val container = if (storageCheck.hasEnoughSpace) {
-        MaterialTheme.colorScheme.surfaceContainerLow
-    } else {
-        com.example.ui.theme.StatusWarningContainer
-    }
+    val container = if (storageCheck.hasEnoughSpace) MaterialTheme.colorScheme.surfaceContainerLow else StatusWarningContainer
 
     Surface(
         modifier = Modifier.fillMaxWidth(),
@@ -576,7 +603,7 @@ private fun StorageCheckCard(storageCheck: StorageCheckResult) {
                     color = MaterialTheme.colorScheme.onSurface
                 )
                 Text(
-                    text = "Available: ${FormatUtils.formatBytes(storageCheck.availableFreeBytes)} (includes chunk temp safety headroom)",
+                    text = "Available: ${FormatUtils.formatBytes(storageCheck.availableFreeBytes)}",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

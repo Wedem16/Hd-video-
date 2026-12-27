@@ -121,14 +121,24 @@ fun DiagnosticsBottomSheet(
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         Text(
-                            text = "Hardware Encoders",
+                            text = "Hardware Encoders & Formats",
                             style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
                             color = MaterialTheme.colorScheme.primary
                         )
-                        EncoderRow("H.265 (HEVC)", capabilities.hevcEncoder)
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outline)
-                        EncoderRow("H.264 (AVC)", capabilities.avcEncoder)
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+                        com.example.model.VideoCodecPreference.entries.forEachIndexed { idx, codec ->
+                            EncoderRow(codec.label, capabilities.encoderFor(codec))
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+                        }
+                        DiagLine(
+                            label = "10-bit HDR Editing",
+                            value = if (capabilities.hdrEditingSupported) "Supported" else "SDR Fallback",
+                            positive = capabilities.hdrEditingSupported
+                        )
+                        DiagLine(
+                            label = "Dolby Vision HW",
+                            value = if (capabilities.dolbyVisionEncodeSupported) "Supported" else "Fallback HDR10",
+                            positive = capabilities.dolbyVisionEncodeSupported
+                        )
                         DiagLine(
                             label = "Vulkan Compute",
                             value = capabilities.vulkanVersionLabel,

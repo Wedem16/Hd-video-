@@ -209,7 +209,7 @@ fun SideBySidePreviewScreen(
                 PreviewVideoPane(
                     player = enhancedPlayer,
                     badgeTitle = "ENHANCED",
-                    badgeSpecs = "${preview.outputWidth}×${preview.outputHeight} · ${preview.outputFps} fps · ${preview.codecUsed.shortLabel}",
+                    badgeSpecs = "${preview.outputWidth}×${preview.outputHeight} · ${FormatUtils.formatFps(preview.outputFps)} · ${preview.hdrLabel} · ${preview.codecUsed.shortLabel}",
                     isEnhanced = true,
                     aspectRatio = paneAspect,
                     contentDesc = stringResource(R.string.cd_enhanced_preview),

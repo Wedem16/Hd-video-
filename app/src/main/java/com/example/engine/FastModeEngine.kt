@@ -24,10 +24,14 @@ import androidx.media3.transformer.ExportResult
 import androidx.media3.transformer.ProgressHolder
 import androidx.media3.transformer.Transformer
 import androidx.media3.transformer.VideoEncoderSettings
+import com.example.logging.AppLogger
 import com.example.model.DeviceCapabilities
 import com.example.model.EnhancementConfig
+import com.example.model.HdrModePreference
+import com.example.model.OutputDimensions
 import com.example.model.ProcessingChunk
 import com.example.model.ProcessingStage
+import com.example.model.TargetFrameRate
 import com.example.model.VideoCodecPreference
 import com.example.model.VideoMetadata
 import kotlinx.coroutines.CancellableContinuation
@@ -43,8 +47,10 @@ data class EnhancementResult(
     val outputFile: File,
     val outputWidth: Int,
     val outputHeight: Int,
-    val outputFps: Int,
+    val outputFps: Float,
+    val outputBitrateBps: Long,
     val codecUsed: VideoCodecPreference,
+    val hdrLabel: String,
     val audioPreserved: Boolean,
     val chunksProcessed: Int
 )
@@ -57,11 +63,6 @@ data class EngineProgress(
     val activeCodec: VideoCodecPreference
 )
 
-/**
- * Pluggable video enhancement engine contract.
- * Phase 1 implements [FastModeEngine] (Media3 Transformer + OpenGL ES shaders).
- * Phase 2 will add AiModeEngine (ncnn + Vulkan with Real-ESRGAN & RIFE).
- */
 interface EnhancementEngine {
     suspend fun renderPreview(
         context: Context,
@@ -96,6 +97,7 @@ class FastModeEngine : EnhancementEngine {
 
     override fun cancelActive() {
         cancelled = true
+        AppLogger.warn(TAG, "Cancellation requested")
         mainHandler.post {
             runCatching { activeTransformer?.cancel() }
             activeTransformer = null
@@ -116,14 +118,22 @@ class FastModeEngine : EnhancementEngine {
         val chunk = ProcessingChunk(index = 0, startMs = startMs, endMs = endMs)
 
         val targetTier = ChunkPlanner.resolveHighestSupportedTier(capabilities, config.resolutionTier)
-        val preferredCodec = ChunkPlanner.resolveCodecForTier(capabilities, targetTier, config.codecPreference)
+        val preferredCodec = resolveRequestedCodec(capabilities, targetTier, config)
         val dims = ChunkPlanner.computeOutputDimensions(metadata.displayWidth, metadata.displayHeight, targetTier)
         val targetFps = ChunkPlanner.resolveEffectiveFps(metadata.frameRate, config.targetFrameRate)
 
-        val usedCodec = exportChunkWithFallback(
+        AppLogger.info(
+            TAG,
+            "Preview 3s [${startMs}..${endMs}ms] -> ${dims.label} @ ${targetFps}fps, " +
+                "codec=${preferredCodec.shortLabel}, quality=${config.qualityPreset.label}, " +
+                "hdr=${config.hdrMode.label}, sharpen=${(config.sharpenStrength * 100).toInt()}%, denoise=${(config.denoiseStrength * 100).toInt()}%"
+        )
+
+        val (usedCodec, usedHdrMode) = exportChunkWithFallback(
             context = context,
             metadata = metadata,
             config = config,
+            capabilities = capabilities,
             chunk = chunk,
             outputWidth = dims.width,
             outputHeight = dims.height,
@@ -134,12 +144,27 @@ class FastModeEngine : EnhancementEngine {
             onChunkProgress = onProgress
         )
 
+        val actual = VideoMetadataReader.readActualOutputStats(
+            file = outputFile,
+            fallbackWidth = dims.width,
+            fallbackHeight = dims.height,
+            fallbackFps = targetFps.toFloat()
+        )
+        AppLogger.success(
+            TAG,
+            "Preview ready (actual): ${actual.width}×${actual.height}, " +
+                "${String.format(java.util.Locale.US, "%.1f", actual.fps)} fps, " +
+                "${actual.bitrateBps / 1000} kbps, hdr=${actual.hdrLabel}, codec=${usedCodec.shortLabel}"
+        )
+
         return EnhancementResult(
             outputFile = outputFile,
-            outputWidth = dims.width,
-            outputHeight = dims.height,
-            outputFps = targetFps,
+            outputWidth = actual.width,
+            outputHeight = actual.height,
+            outputFps = actual.fps,
+            outputBitrateBps = actual.bitrateBps,
             codecUsed = usedCodec,
+            hdrLabel = actual.hdrLabel.ifBlank { usedHdrMode },
             audioPreserved = metadata.hasAudio,
             chunksProcessed = 1
         )
@@ -158,7 +183,7 @@ class FastModeEngine : EnhancementEngine {
         if (!workDir.exists()) workDir.mkdirs()
 
         val targetTier = ChunkPlanner.resolveHighestSupportedTier(capabilities, config.resolutionTier)
-        val initialCodec = ChunkPlanner.resolveCodecForTier(capabilities, targetTier, config.codecPreference)
+        val initialCodec = resolveRequestedCodec(capabilities, targetTier, config)
         val dims = ChunkPlanner.computeOutputDimensions(metadata.displayWidth, metadata.displayHeight, targetTier)
         val targetFps = ChunkPlanner.resolveEffectiveFps(metadata.frameRate, config.targetFrameRate)
 
@@ -167,14 +192,23 @@ class FastModeEngine : EnhancementEngine {
             isLowRamDevice = capabilities.isLowRamDevice
         )
         var usedCodec = initialCodec
+        var usedHdrLabel = config.hdrMode.label
+
+        AppLogger.info(
+            TAG,
+            "Full export (${chunks.size} chunk(s)): ${metadata.displayWidth}×${metadata.displayHeight}@${metadata.frameRate.toInt()} -> " +
+                "${dims.label}@${targetFps}fps, codec=${initialCodec.shortLabel}, quality=${config.qualityPreset.label}, " +
+                "hdr=${config.hdrMode.label}, sharpen=${(config.sharpenStrength * 100).toInt()}%, denoise=${(config.denoiseStrength * 100).toInt()}%"
+        )
 
         onProgress(EngineProgress(0, 1, chunks.size, ProcessingStage.PREPARING, usedCodec))
 
         if (chunks.size == 1) {
-            usedCodec = exportChunkWithFallback(
+            val (codec, hdr) = exportChunkWithFallback(
                 context = context,
                 metadata = metadata,
                 config = config,
+                capabilities = capabilities,
                 chunk = chunks.first(),
                 outputWidth = dims.width,
                 outputHeight = dims.height,
@@ -193,89 +227,113 @@ class FastModeEngine : EnhancementEngine {
                     )
                 )
             }
-            return EnhancementResult(
-                outputFile = outputFile,
-                outputWidth = dims.width,
-                outputHeight = dims.height,
-                outputFps = targetFps,
-                codecUsed = usedCodec,
-                audioPreserved = metadata.hasAudio,
-                chunksProcessed = 1
-            )
-        }
+            usedCodec = codec
+            usedHdrLabel = hdr
+        } else {
+            val chunkFiles = mutableListOf<File>()
+            try {
+                val totalMs = metadata.durationMs.coerceAtLeast(1L)
+                var accumulatedMs = 0L
 
-        // Multi-chunk processing: render each bounded chunk sequentially to cap memory pressure
-        val chunkFiles = mutableListOf<File>()
-        try {
-            val totalMs = metadata.durationMs.coerceAtLeast(1L)
-            var accumulatedMs = 0L
+                chunks.forEachIndexed { idx, chunk ->
+                    if (cancelled) throw kotlinx.coroutines.CancellationException("Cancelled by user")
+                    val chunkFile = File(workDir, "chunk_${idx}.mp4")
+                    if (chunkFile.exists()) chunkFile.delete()
 
-            chunks.forEachIndexed { idx, chunk ->
-                if (cancelled) throw kotlinx.coroutines.CancellationException("Cancelled by user")
-                val chunkFile = File(workDir, "chunk_${idx}.mp4")
-                if (chunkFile.exists()) chunkFile.delete()
-
-                usedCodec = exportChunkWithFallback(
-                    context = context,
-                    metadata = metadata,
-                    config = config,
-                    chunk = chunk,
-                    outputWidth = dims.width,
-                    outputHeight = dims.height,
-                    targetFps = targetFps,
-                    preferredCodec = usedCodec,
-                    destination = chunkFile,
-                    includeAudio = false // Audio stitched verbatim from original source to stay drift-free
-                ) { chunkPct ->
-                    val chunkDoneMs = chunk.durationMs * (chunkPct / 100.0)
-                    val overall = (((accumulatedMs + chunkDoneMs) / totalMs.toDouble()) * 90.0)
-                        .toInt()
-                        .coerceIn(0, 90)
-                    onProgress(
-                        EngineProgress(
-                            overallPercent = overall,
-                            currentChunk = idx + 1,
-                            totalChunks = chunks.size,
-                            stage = ProcessingStage.ENHANCING,
-                            activeCodec = usedCodec
+                    AppLogger.info(TAG, "Chunk ${idx + 1}/${chunks.size}: [${chunk.startMs}..${chunk.endMs}ms]")
+                    val (codec, hdr) = exportChunkWithFallback(
+                        context = context,
+                        metadata = metadata,
+                        config = config,
+                        capabilities = capabilities,
+                        chunk = chunk,
+                        outputWidth = dims.width,
+                        outputHeight = dims.height,
+                        targetFps = targetFps,
+                        preferredCodec = usedCodec,
+                        destination = chunkFile,
+                        includeAudio = false
+                    ) { chunkPct ->
+                        val chunkDoneMs = chunk.durationMs * (chunkPct / 100.0)
+                        val overall = (((accumulatedMs + chunkDoneMs) / totalMs.toDouble()) * 90.0)
+                            .toInt()
+                            .coerceIn(0, 90)
+                        onProgress(
+                            EngineProgress(
+                                overallPercent = overall,
+                                currentChunk = idx + 1,
+                                totalChunks = chunks.size,
+                                stage = ProcessingStage.ENHANCING,
+                                activeCodec = usedCodec
+                            )
                         )
-                    )
+                    }
+                    usedCodec = codec
+                    usedHdrLabel = hdr
+                    chunkFiles.add(chunkFile)
+                    accumulatedMs += chunk.durationMs
                 }
 
-                chunkFiles.add(chunkFile)
-                accumulatedMs += chunk.durationMs
+                if (cancelled) throw kotlinx.coroutines.CancellationException("Cancelled by user")
+                onProgress(EngineProgress(92, chunks.size, chunks.size, ProcessingStage.MERGING, usedCodec))
+                mergeChunksWithOriginalAudio(context, metadata, chunkFiles, outputFile)
+                onProgress(EngineProgress(100, chunks.size, chunks.size, ProcessingStage.MERGING, usedCodec))
+            } finally {
+                chunkFiles.forEach { runCatching { it.delete() } }
             }
-
-            if (cancelled) throw kotlinx.coroutines.CancellationException("Cancelled by user")
-            onProgress(EngineProgress(92, chunks.size, chunks.size, ProcessingStage.MERGING, usedCodec))
-
-            // Stitch processed video chunks and mux original audio in sync
-            mergeChunksWithOriginalAudio(
-                context = context,
-                originalMetadata = metadata,
-                chunkFiles = chunkFiles,
-                outputFile = outputFile
-            )
-
-            onProgress(EngineProgress(100, chunks.size, chunks.size, ProcessingStage.MERGING, usedCodec))
-            return EnhancementResult(
-                outputFile = outputFile,
-                outputWidth = dims.width,
-                outputHeight = dims.height,
-                outputFps = targetFps,
-                codecUsed = usedCodec,
-                audioPreserved = metadata.hasAudio,
-                chunksProcessed = chunks.size
-            )
-        } finally {
-            chunkFiles.forEach { runCatching { it.delete() } }
         }
+
+        val actual = VideoMetadataReader.readActualOutputStats(
+            file = outputFile,
+            fallbackWidth = dims.width,
+            fallbackHeight = dims.height,
+            fallbackFps = targetFps.toFloat()
+        )
+        AppLogger.success(
+            TAG,
+            "Export verified: ${actual.width}×${actual.height}, " +
+                "${String.format(java.util.Locale.US, "%.1f", actual.fps)} fps, " +
+                "${actual.bitrateBps / 1000} kbps, hdr=${actual.hdrLabel}, size=${outputFile.length() / 1024} KB"
+        )
+
+        return EnhancementResult(
+            outputFile = outputFile,
+            outputWidth = actual.width,
+            outputHeight = actual.height,
+            outputFps = actual.fps,
+            outputBitrateBps = actual.bitrateBps,
+            codecUsed = usedCodec,
+            hdrLabel = actual.hdrLabel.ifBlank { usedHdrLabel },
+            audioPreserved = metadata.hasAudio,
+            chunksProcessed = chunks.size
+        )
+    }
+
+    private fun resolveRequestedCodec(
+        capabilities: DeviceCapabilities,
+        tier: com.example.model.ResolutionTier,
+        config: EnhancementConfig
+    ): VideoCodecPreference {
+        // Dolby Vision HDR mode prefers DV encoder when available, else HEVC 10-bit HDR10
+        if (config.hdrMode == HdrModePreference.DOLBY_VISION || config.codecPreference == VideoCodecPreference.DOLBY_VISION) {
+            if (capabilities.supports(tier, VideoCodecPreference.DOLBY_VISION)) {
+                return VideoCodecPreference.DOLBY_VISION
+            }
+            AppLogger.warn(TAG, "No Dolby Vision encoder for ${tier.label} — falling back to H.265 (HEVC)")
+            return ChunkPlanner.resolveCodecForTier(capabilities, tier, VideoCodecPreference.HEVC)
+        }
+        val resolved = ChunkPlanner.resolveCodecForTier(capabilities, tier, config.codecPreference)
+        if (resolved != config.codecPreference) {
+            AppLogger.warn(TAG, "${config.codecPreference.shortLabel} unavailable at ${tier.label} — switched to ${resolved.shortLabel}")
+        }
+        return resolved
     }
 
     private suspend fun exportChunkWithFallback(
         context: Context,
         metadata: VideoMetadata,
         config: EnhancementConfig,
+        capabilities: DeviceCapabilities,
         chunk: ProcessingChunk,
         outputWidth: Int,
         outputHeight: Int,
@@ -284,27 +342,87 @@ class FastModeEngine : EnhancementEngine {
         destination: File,
         includeAudio: Boolean,
         onChunkProgress: (Int) -> Unit
-    ): VideoCodecPreference {
-        return try {
-            exportSingleChunk(
-                context, metadata, config, chunk, outputWidth, outputHeight,
-                targetFps, preferredCodec, destination, includeAudio, onChunkProgress
-            )
-            preferredCodec
-        } catch (firstError: Exception) {
-            if (cancelled) throw firstError
-            val fallbackCodec = if (preferredCodec == VideoCodecPreference.HEVC) {
-                VideoCodecPreference.AVC
-            } else {
-                throw firstError
+    ): Pair<VideoCodecPreference, String> {
+        val hdrPlan = resolveHdrMode(config.hdrMode, metadata, capabilities)
+        val attempts = linkedSetOf(
+            Pair(preferredCodec, hdrPlan),
+            Pair(preferredCodec, Composition.HDR_MODE_TONE_MAP_HDR_TO_SDR_USING_OPEN_GL),
+            Pair(VideoCodecPreference.HEVC, Composition.HDR_MODE_TONE_MAP_HDR_TO_SDR_USING_OPEN_GL),
+            Pair(VideoCodecPreference.AVC, Composition.HDR_MODE_TONE_MAP_HDR_TO_SDR_USING_OPEN_GL)
+        ).toList()
+
+        var lastError: Exception? = null
+        for ((index, attempt) in attempts.withIndex()) {
+            if (cancelled) throw kotlinx.coroutines.CancellationException("Cancelled")
+            val (codec, hdrMode) = attempt
+            if (index > 0) {
+                AppLogger.warn(
+                    TAG,
+                    "Retrying with fallback: codec=${codec.shortLabel}, hdrMode=${hdrModeName(hdrMode)}"
+                )
             }
-            if (destination.exists()) destination.delete()
-            exportSingleChunk(
-                context, metadata, config, chunk, outputWidth, outputHeight,
-                targetFps, fallbackCodec, destination, includeAudio, onChunkProgress
-            )
-            fallbackCodec
+            try {
+                exportSingleChunk(
+                    context = context,
+                    metadata = metadata,
+                    config = config,
+                    chunk = chunk,
+                    outputWidth = outputWidth,
+                    outputHeight = outputHeight,
+                    targetFps = targetFps,
+                    codec = codec,
+                    hdrMode = hdrMode,
+                    destination = destination,
+                    includeAudio = includeAudio,
+                    onProgress = onChunkProgress
+                )
+                return Pair(codec, hdrModeName(hdrMode))
+            } catch (e: Exception) {
+                if (cancelled) throw e
+                lastError = e
+                AppLogger.error(TAG, "Attempt failed (${codec.shortLabel}/${hdrModeName(hdrMode)})", e)
+                if (destination.exists()) destination.delete()
+            }
         }
+        throw lastError ?: IllegalStateException("All hardware encoding attempts failed.")
+    }
+
+    private fun resolveHdrMode(
+        preference: HdrModePreference,
+        metadata: VideoMetadata,
+        capabilities: DeviceCapabilities
+    ): Int {
+        return when (preference) {
+            HdrModePreference.SDR -> Composition.HDR_MODE_TONE_MAP_HDR_TO_SDR_USING_OPEN_GL
+            HdrModePreference.AUTO -> {
+                if (metadata.isHdr && capabilities.hdrEditingSupported) {
+                    Composition.HDR_MODE_KEEP_HDR
+                } else {
+                    Composition.HDR_MODE_TONE_MAP_HDR_TO_SDR_USING_OPEN_GL
+                }
+            }
+            HdrModePreference.HDR10, HdrModePreference.HLG, HdrModePreference.DOLBY_VISION -> {
+                if (capabilities.hdrEditingSupported) {
+                    Composition.HDR_MODE_KEEP_HDR
+                } else {
+                    AppLogger.warn(TAG, "HDR editing unsupported on this device — tone-mapping to SDR")
+                    Composition.HDR_MODE_TONE_MAP_HDR_TO_SDR_USING_OPEN_GL
+                }
+            }
+        }
+    }
+
+    private fun hdrModeName(hdrMode: Int): String = when (hdrMode) {
+        Composition.HDR_MODE_KEEP_HDR -> "HDR"
+        else -> "SDR"
+    }
+
+    private fun mimeForCodec(codec: VideoCodecPreference): String = when (codec) {
+        VideoCodecPreference.HEVC -> MimeTypes.VIDEO_H265
+        VideoCodecPreference.AVC -> MimeTypes.VIDEO_H264
+        VideoCodecPreference.DOLBY_VISION -> MimeTypes.VIDEO_DOLBY_VISION
+        VideoCodecPreference.AV1 -> MimeTypes.VIDEO_AV1
+        VideoCodecPreference.VP9 -> MimeTypes.VIDEO_VP9
     }
 
     private suspend fun exportSingleChunk(
@@ -316,21 +434,33 @@ class FastModeEngine : EnhancementEngine {
         outputHeight: Int,
         targetFps: Int,
         codec: VideoCodecPreference,
+        hdrMode: Int,
         destination: File,
         includeAudio: Boolean,
         onProgress: (Int) -> Unit
     ) {
         if (destination.exists()) destination.delete()
+
         val videoEffects = buildList<Effect> {
-            // Preserve aspect ratio and scale to target resolution
+            // 1. Scale to exact target aspect-preserved dimensions
             add(Presentation.createForWidthAndHeight(outputWidth, outputHeight, Presentation.LAYOUT_SCALE_TO_FIT))
-            // Apply bilateral noise reduction and anti-halo unsharp mask shader
-            if (config.denoiseStrength > 0.01f || config.sharpenStrength > 0.01f) {
+
+            // 2. Apply resolution-adaptive denoise & multi-scale CAS sharpening
+            if (config.denoiseStrength > 0.005f || config.sharpenStrength > 0.005f) {
                 add(FastEnhanceGlEffect(config.sharpenStrength, config.denoiseStrength))
             }
-            // Frame-rate reduction when targeting lower FPS than input
-            if (config.targetFrameRate.fps != null && config.targetFrameRate.fps < metadata.frameRate.toInt()) {
-                add(FrameDropEffect.createDefaultFrameDropEffect(targetFps.toFloat()))
+
+            // 3. Apply REAL frame-rate conversion!
+            when {
+                config.targetFrameRate == TargetFrameRate.ORIGINAL -> Unit
+                targetFps > metadata.frameRate.toInt() + 1 -> {
+                    AppLogger.info(TAG, "Applying temporal frame interpolation: ${metadata.frameRate.toInt()} -> $targetFps fps")
+                    add(FrameRateInterpolatorEffect(targetFps))
+                }
+                targetFps < metadata.frameRate.toInt() - 1 -> {
+                    AppLogger.info(TAG, "Applying frame rate downsample: ${metadata.frameRate.toInt()} -> $targetFps fps")
+                    add(FrameDropEffect.createDefaultFrameDropEffect(targetFps.toFloat()))
+                }
             }
         }
 
@@ -346,20 +476,22 @@ class FastModeEngine : EnhancementEngine {
 
         val editedItem = EditedMediaItem.Builder(mediaItem)
             .setRemoveAudio(!includeAudio)
-            .setFrameRate(targetFps)
             .setEffects(Effects(emptyList(), videoEffects))
             .build()
 
+        val sequence = EditedMediaItemSequence.Builder(listOf(editedItem)).build()
+        val composition = Composition.Builder(listOf(sequence))
+            .setHdrMode(hdrMode)
+            .build()
+
         val bitrateBps = ChunkPlanner.estimateVideoBitrateBps(
-            com.example.model.OutputDimensions(outputWidth, outputHeight),
-            targetFps,
-            codec
+            dimensions = OutputDimensions(outputWidth, outputHeight),
+            fps = targetFps,
+            codec = codec,
+            qualityPreset = config.qualityPreset
         )
-        val mimeType = if (codec == VideoCodecPreference.HEVC) {
-            MimeTypes.VIDEO_H265
-        } else {
-            MimeTypes.VIDEO_H264
-        }
+        val mimeType = mimeForCodec(codec)
+        AppLogger.info(TAG, "Encoding with $mimeType @ ${bitrateBps / 1000} kbps, hdrMode=${hdrModeName(hdrMode)}, fallback=false")
 
         suspendCancellableCoroutine<Unit> { cont ->
             val progressHolder = ProgressHolder()
@@ -388,9 +520,10 @@ class FastModeEngine : EnhancementEngine {
                         .setBitrate(bitrateBps)
                         .build()
 
+                    // setEnableFallback(false) ensures Media3 never silently drops resolution or quality!
                     val encoderFactory = DefaultEncoderFactory.Builder(context)
                         .setRequestedVideoEncoderSettings(encoderSettings)
-                        .setEnableFallback(true)
+                        .setEnableFallback(false)
                         .build()
 
                     val listener = object : Transformer.Listener {
@@ -419,7 +552,7 @@ class FastModeEngine : EnhancementEngine {
                         .build()
 
                     activeTransformer = transformer
-                    transformer.start(editedItem, destination.absolutePath)
+                    transformer.start(composition, destination.absolutePath)
                     mainHandler.postDelayed(pollRunnable, 200L)
                 } catch (e: Exception) {
                     mainHandler.removeCallbacks(pollRunnable)
@@ -443,10 +576,6 @@ class FastModeEngine : EnhancementEngine {
         if (cont.isActive) cont.resumeWithException(error)
     }
 
-    /**
-     * Losslessly concatenates chunk MP4 video tracks and muxes the original audio track in sync.
-     * Falls back cleanly to Media3 Composition stitching if extractor codecs vary across chunks.
-     */
     private suspend fun mergeChunksWithOriginalAudio(
         context: Context,
         originalMetadata: VideoMetadata,
@@ -459,8 +588,8 @@ class FastModeEngine : EnhancementEngine {
         }.getOrDefault(false)
 
         if (!muxerSuccess) {
+            AppLogger.warn(TAG, "Fast mux unavailable for audio codec — using Media3 Composition stitch")
             if (outputFile.exists()) outputFile.delete()
-            // Reliable Media3 multi-chunk concatenation fallback
             val videoItems = chunkFiles.map { file ->
                 EditedMediaItem.Builder(MediaItem.fromUri(file.toURI().toString()))
                     .setRemoveAudio(true)
@@ -516,7 +645,6 @@ class FastModeEngine : EnhancementEngine {
                     val fmt = audioExtractor.getTrackFormat(i)
                     val mime = fmt.getString(MediaFormat.KEY_MIME) ?: continue
                     if (mime.startsWith("audio/")) {
-                        // MP4 supports AAC directly; fallback to Composition stitch for exotic audio codecs
                         if (mime.equals(MediaFormat.MIMETYPE_AUDIO_AAC, ignoreCase = true)) {
                             audioTrackIndex = muxer.addTrack(fmt)
                             audioSrcTrack = i
@@ -552,7 +680,7 @@ class FastModeEngine : EnhancementEngine {
                     extractor.selectTrack(srcTrack)
 
                     var lastPtsUs = 0L
-                    var minDeltaUs = 33_333L
+                    var minDeltaUs = 16_666L
                     var prevPtsUs = -1L
 
                     while (!cancelled) {
@@ -652,5 +780,9 @@ class FastModeEngine : EnhancementEngine {
                 activeTransformer = null
             }
         }
+    }
+
+    companion object {
+        private const val TAG = "FastEngine"
     }
 }

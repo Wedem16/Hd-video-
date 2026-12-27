@@ -11,13 +11,20 @@ import com.example.data.PreferencesRepository
 import com.example.engine.ChunkPlanner
 import com.example.engine.DeviceCapabilityInspector
 import com.example.engine.FastModeEngine
+import com.example.engine.NetworkMonitor
+import com.example.engine.OnlineEnhancementEngine
 import com.example.engine.VideoMetadataReader
+import com.example.logging.AppLogger
+import com.example.logging.LogEntry
 import com.example.model.AiModelSlotType
 import com.example.model.DeviceCapabilities
 import com.example.model.EnhancementConfig
+import com.example.model.HdrModePreference
+import com.example.model.OnlineServerConfig
 import com.example.model.OutputDimensions
 import com.example.model.ProcessingJobState
 import com.example.model.ProcessingMode
+import com.example.model.QualityPreset
 import com.example.model.ResolutionTier
 import com.example.model.SavedModelSlot
 import com.example.model.StorageCheckResult
@@ -50,20 +57,34 @@ data class StudioUiState(
     val targetDimensions: OutputDimensions? = null,
     val storageCheck: StorageCheckResult? = null,
     val activeChunkCount: Int = 1,
+    val estimatedBitrateBps: Long = 0L,
     val statusBanner: String? = null,
     val cacheSizeBytes: Long = 0L,
     val showDiagnosticsSheet: Boolean = false,
-    val showLicensesDialog: Boolean = false
+    val showLogsSheet: Boolean = false,
+    val showOnlineConfigSheet: Boolean = false,
+    val showLicensesDialog: Boolean = false,
+    val onlineTestMessage: String? = null,
+    val onlineTestInProgress: Boolean = false
 )
 
 class UpscaleViewModel(application: Application) : AndroidViewModel(application) {
 
     private val prefsRepo = PreferencesRepository(application.applicationContext)
     private val previewEngine = FastModeEngine()
+    private val onlineTester = OnlineEnhancementEngine()
+    private val networkMonitor = NetworkMonitor(application.applicationContext)
     private var previewJob: Job? = null
 
     private val _uiState = MutableStateFlow(StudioUiState())
     val uiState: StateFlow<StudioUiState> = _uiState.asStateFlow()
+
+    val isDeviceOnline: StateFlow<Boolean> = networkMonitor.isOnline
+
+    val onlineConfig: StateFlow<OnlineServerConfig> = prefsRepo.onlineConfigFlow
+        .stateIn(viewModelScope, SharingStarted.Eagerly, OnlineServerConfig())
+
+    val logs: StateFlow<List<LogEntry>> = AppLogger.entries
 
     val jobState: StateFlow<ProcessingJobState> = ProcessingJobBus.jobState
         .stateIn(viewModelScope, SharingStarted.Eagerly, ProcessingJobState.Idle)
@@ -76,6 +97,7 @@ class UpscaleViewModel(application: Application) : AndroidViewModel(application)
         )
 
     init {
+        AppLogger.info("App", "Luma4K started (Offline GPU + Online Cloud ready)")
         refreshCapabilities()
         restorePreferences()
         refreshCacheSize()
@@ -86,13 +108,17 @@ class UpscaleViewModel(application: Application) : AndroidViewModel(application)
             val savedSharpen = prefsRepo.sharpenFlow.first()
             val savedDenoise = prefsRepo.denoiseFlow.first()
             val savedCodec = prefsRepo.codecFlow.first()
+            val savedQuality = prefsRepo.qualityFlow.first()
+            val savedHdr = prefsRepo.hdrFlow.first()
             _uiState.update { state ->
                 val resolvedCodec = savedCodec ?: state.capabilities?.preferredCodec ?: VideoCodecPreference.HEVC
                 state.copy(
                     config = state.config.copy(
                         sharpenStrength = savedSharpen,
                         denoiseStrength = savedDenoise,
-                        codecPreference = resolvedCodec
+                        codecPreference = resolvedCodec,
+                        qualityPreset = savedQuality,
+                        hdrMode = savedHdr
                     )
                 )
             }
@@ -121,49 +147,48 @@ class UpscaleViewModel(application: Application) : AndroidViewModel(application)
     fun onVideoSelected(uri: Uri) {
         viewModelScope.launch {
             _uiState.update {
-                it.copy(
-                    isLoadingVideo = true,
-                    loadError = null,
-                    statusBanner = null,
-                    thumbnailBitmap = null
-                )
+                it.copy(isLoadingVideo = true, loadError = null, statusBanner = null, thumbnailBitmap = null)
             }
             ProcessingJobBus.resetToIdle()
-            val result = VideoMetadataReader.read(getApplication(), uri)
-            result.onSuccess { metadata ->
-                val caps = _uiState.value.capabilities
-                    ?: DeviceCapabilityInspector.inspect(getApplication())
-                val bestDefaultTier = when {
-                    metadata.displayWidth >= 1920 || metadata.displayHeight >= 1920 ->
-                        ChunkPlanner.resolveHighestSupportedTier(caps, ResolutionTier.P2160)
-                    else ->
-                        ChunkPlanner.resolveHighestSupportedTier(caps, ResolutionTier.P1440)
-                }
-                val codec = ChunkPlanner.resolveCodecForTier(caps, bestDefaultTier, _uiState.value.config.codecPreference)
-
-                _uiState.update { state ->
-                    state.copy(
-                        capabilities = caps,
-                        selectedVideo = metadata,
-                        isLoadingVideo = false,
-                        loadError = null,
-                        config = state.config.copy(
-                            resolutionTier = bestDefaultTier,
-                            codecPreference = codec,
-                            previewStartMs = 0L
+            VideoMetadataReader.read(getApplication(), uri)
+                .onSuccess { metadata ->
+                    val caps = _uiState.value.capabilities
+                        ?: DeviceCapabilityInspector.inspect(getApplication())
+                    val bestDefaultTier = when {
+                        metadata.displayWidth >= 1920 || metadata.displayHeight >= 1920 ->
+                            ChunkPlanner.resolveHighestSupportedTier(caps, ResolutionTier.P2160)
+                        else ->
+                            ChunkPlanner.resolveHighestSupportedTier(caps, ResolutionTier.P1440)
+                    }
+                    val codec = ChunkPlanner.resolveCodecForTier(caps, bestDefaultTier, _uiState.value.config.codecPreference)
+                    _uiState.update { state ->
+                        state.copy(
+                            capabilities = caps,
+                            selectedVideo = metadata,
+                            isLoadingVideo = false,
+                            loadError = null,
+                            config = state.config.copy(
+                                resolutionTier = bestDefaultTier,
+                                codecPreference = codec,
+                                hdrMode = if (metadata.isDolbyVision) HdrModePreference.DOLBY_VISION
+                                else if (metadata.isHdr) HdrModePreference.AUTO
+                                else state.config.hdrMode,
+                                previewStartMs = 0L
+                            )
                         )
-                    )
+                    }
+                    recomputeDerived()
+                    loadThumbnailAsync(uri)
                 }
-                recomputeDerived()
-                loadThumbnailAsync(uri)
-            }.onFailure { err ->
-                _uiState.update {
-                    it.copy(
-                        isLoadingVideo = false,
-                        loadError = err.localizedMessage ?: "Unable to read this video file."
-                    )
+                .onFailure { err ->
+                    AppLogger.error("Metadata", "Failed to read selected video", err)
+                    _uiState.update {
+                        it.copy(
+                            isLoadingVideo = false,
+                            loadError = err.localizedMessage ?: "Unable to read this video file."
+                        )
+                    }
                 }
-            }
         }
     }
 
@@ -178,32 +203,25 @@ class UpscaleViewModel(application: Application) : AndroidViewModel(application)
                     runCatching { retriever.release() }
                 }
             }.getOrNull()
-            if (bitmap != null) {
-                _uiState.update { it.copy(thumbnailBitmap = bitmap) }
-            }
+            if (bitmap != null) _uiState.update { it.copy(thumbnailBitmap = bitmap) }
         }
     }
 
     fun selectMode(mode: ProcessingMode) {
-        val caps = _uiState.value.capabilities
-        if (mode == ProcessingMode.AI) {
-            val message = if (caps?.vulkanSupported == false) {
-                "Vulkan is not supported on this phone — falling back to Fast Mode."
-            } else {
-                "AI Mode (Real-ESRGAN + RIFE via ncnn/Vulkan) arrives in Phase 2. Using Fast Mode for now; you can pre-import model files in Diagnostics."
+        if (mode == ProcessingMode.ONLINE) {
+            val note = when {
+                !isDeviceOnline.value -> "No internet detected — configure Online Mode for when you reconnect, or enhance Offline now."
+                !onlineConfig.value.isConfigured -> "Online Cloud gives much higher Real-ESRGAN + RIFE quality. Tap 'Setup Cloud' to connect your server URL, or fall back to Offline."
+                else -> "Online Cloud connected — videos will use remote AI super-resolution with automatic Offline fallback."
             }
+            AppLogger.info("Mode", "Switched to Online Mode (net=${isDeviceOnline.value}, configured=${onlineConfig.value.isConfigured})")
             _uiState.update {
-                it.copy(
-                    config = it.config.copy(mode = ProcessingMode.FAST),
-                    statusBanner = message
-                )
+                it.copy(config = it.config.copy(mode = ProcessingMode.ONLINE), statusBanner = note)
             }
         } else {
+            AppLogger.info("Mode", "Switched to Offline Mode (on-device GPU shaders)")
             _uiState.update {
-                it.copy(
-                    config = it.config.copy(mode = ProcessingMode.FAST),
-                    statusBanner = null
-                )
+                it.copy(config = it.config.copy(mode = ProcessingMode.OFFLINE), statusBanner = null)
             }
         }
     }
@@ -211,37 +229,35 @@ class UpscaleViewModel(application: Application) : AndroidViewModel(application)
     fun selectResolution(tier: ResolutionTier) {
         val caps = _uiState.value.capabilities
         if (caps != null && !caps.supportsAnyCodec(tier)) {
-            val max = caps.maxSupportedTier
             _uiState.update {
-                it.copy(
-                    statusBanner = "This device's hardware encoder tops out at ${max.label}. Offering ${max.label} instead."
-                )
+                it.copy(statusBanner = "Hardware encoder tops out at ${caps.maxSupportedTier.label}.")
             }
             return
         }
         val resolvedCodec = if (caps != null) {
             ChunkPlanner.resolveCodecForTier(caps, tier, _uiState.value.config.codecPreference)
-        } else {
-            _uiState.value.config.codecPreference
-        }
-        val fallbackNote = if (resolvedCodec != _uiState.value.config.codecPreference) {
-            "${_uiState.value.config.codecPreference.shortLabel} doesn't support ${tier.label} here — switched to ${resolvedCodec.shortLabel}."
-        } else {
-            null
-        }
+        } else _uiState.value.config.codecPreference
         _uiState.update {
             it.copy(
                 config = it.config.copy(resolutionTier = tier, codecPreference = resolvedCodec),
-                statusBanner = fallbackNote
+                statusBanner = if (resolvedCodec != it.config.codecPreference) {
+                    "Switched codec to ${resolvedCodec.shortLabel} for ${tier.label}."
+                } else null
             )
         }
         recomputeDerived()
     }
 
+    fun selectQualityPreset(preset: QualityPreset) {
+        _uiState.update { it.copy(config = it.config.copy(qualityPreset = preset)) }
+        viewModelScope.launch { prefsRepo.saveQuality(preset) }
+        AppLogger.info("Config", "Quality preset set to ${preset.label} (${preset.bitrateMultiplier}x bitrate)")
+        recomputeDerived()
+    }
+
     fun selectFrameRate(target: TargetFrameRate) {
-        _uiState.update {
-            it.copy(config = it.config.copy(targetFrameRate = target), statusBanner = null)
-        }
+        _uiState.update { it.copy(config = it.config.copy(targetFrameRate = target), statusBanner = null) }
+        AppLogger.info("Config", "Target FPS set to ${target.label}")
         recomputeDerived()
     }
 
@@ -249,18 +265,33 @@ class UpscaleViewModel(application: Application) : AndroidViewModel(application)
         val caps = _uiState.value.capabilities
         val tier = _uiState.value.config.resolutionTier
         if (caps != null && !caps.supports(tier, codec)) {
-            _uiState.update {
-                it.copy(
-                    statusBanner = "${codec.shortLabel} hardware encoding is unavailable for ${tier.label} on this device."
-                )
+            val hint = if (codec == VideoCodecPreference.DOLBY_VISION) {
+                "No hardware Dolby Vision encoder detected on this device — HDR10/HEVC will be used as fallback."
+            } else {
+                "${codec.label} hardware encoder is unavailable for ${tier.label} on this phone."
             }
+            AppLogger.warn("Config", hint)
+            _uiState.update { it.copy(statusBanner = hint) }
             return
         }
-        _uiState.update {
-            it.copy(config = it.config.copy(codecPreference = codec), statusBanner = null)
-        }
+        _uiState.update { it.copy(config = it.config.copy(codecPreference = codec), statusBanner = null) }
         viewModelScope.launch { prefsRepo.saveCodec(codec) }
+        AppLogger.info("Config", "Codec set to ${codec.label}")
         recomputeDerived()
+    }
+
+    fun selectHdrMode(hdr: HdrModePreference) {
+        val caps = _uiState.value.capabilities
+        val note = when {
+            hdr == HdrModePreference.DOLBY_VISION && caps?.dolbyVisionEncodeSupported == false ->
+                "Phone lacks a Dolby Vision hardware encoder — will keep HDR10 via HEVC when supported."
+            hdr != HdrModePreference.SDR && hdr != HdrModePreference.AUTO && caps?.hdrEditingSupported == false ->
+                "10-bit HDR editing isn't supported on this hardware — output will safely tone-map to SDR."
+            else -> null
+        }
+        _uiState.update { it.copy(config = it.config.copy(hdrMode = hdr), statusBanner = note) }
+        viewModelScope.launch { prefsRepo.saveHdr(hdr) }
+        AppLogger.info("Config", "HDR mode set to ${hdr.label}")
     }
 
     fun updateSharpen(value: Float) {
@@ -277,22 +308,54 @@ class UpscaleViewModel(application: Application) : AndroidViewModel(application)
 
     fun updatePreviewStartMs(startMs: Long) {
         val video = _uiState.value.selectedVideo ?: return
-        val clamped = ChunkPlanner.clampPreviewStartMs(startMs, video.durationMs)
-        _uiState.update { it.copy(config = it.config.copy(previewStartMs = clamped)) }
+        _uiState.update {
+            it.copy(config = it.config.copy(previewStartMs = ChunkPlanner.clampPreviewStartMs(startMs, video.durationMs)))
+        }
     }
 
-    fun dismissBanner() {
-        _uiState.update { it.copy(statusBanner = null) }
-    }
-
+    fun dismissBanner() = _uiState.update { it.copy(statusBanner = null) }
     fun openDiagnostics(show: Boolean) {
         if (show) refreshCacheSize()
         _uiState.update { it.copy(showDiagnosticsSheet = show) }
     }
-
-    fun openLicenses(show: Boolean) {
-        _uiState.update { it.copy(showLicensesDialog = show) }
+    fun openLogs(show: Boolean) = _uiState.update { it.copy(showLogsSheet = show) }
+    fun openOnlineConfig(show: Boolean) = _uiState.update {
+        it.copy(showOnlineConfigSheet = show, onlineTestMessage = null)
     }
+    fun openLicenses(show: Boolean) = _uiState.update { it.copy(showLicensesDialog = show) }
+
+    fun saveOnlineConfig(url: String, apiKey: String) {
+        val cfg = OnlineServerConfig(url.trim(), apiKey.trim())
+        viewModelScope.launch {
+            prefsRepo.saveOnlineConfig(cfg)
+            AppLogger.info("OnlineCloud", if (cfg.isConfigured) "Saved cloud endpoint: ${cfg.serverUrl}" else "Cleared cloud endpoint")
+            _uiState.update {
+                it.copy(
+                    onlineTestMessage = if (cfg.isConfigured) "Endpoint saved." else "Endpoint cleared.",
+                    statusBanner = null
+                )
+            }
+        }
+    }
+
+    fun testOnlineConnection(url: String, apiKey: String) {
+        val cfg = OnlineServerConfig(url.trim(), apiKey.trim())
+        viewModelScope.launch {
+            _uiState.update { it.copy(onlineTestInProgress = true, onlineTestMessage = "Pinging server…") }
+            val result = onlineTester.testConnection(cfg)
+            _uiState.update {
+                it.copy(
+                    onlineTestInProgress = false,
+                    onlineTestMessage = result.fold(
+                        onSuccess = { msg -> "OK: $msg" },
+                        onFailure = { err -> "Failed: ${err.message}" }
+                    )
+                )
+            }
+        }
+    }
+
+    fun clearLogs() = AppLogger.clear()
 
     fun saveAiModelSlot(type: AiModelSlotType, uri: Uri) {
         viewModelScope.launch {
@@ -336,7 +399,6 @@ class UpscaleViewModel(application: Application) : AndroidViewModel(application)
             try {
                 val previewDir = File(getApplication<Application>().cacheDir, "previews").apply { mkdirs() }
                 val previewFile = File(previewDir, "sample_3s_${System.currentTimeMillis()}.mp4")
-                // Keep only the latest preview file
                 previewDir.listFiles()?.forEach { runCatching { it.delete() } }
 
                 val result = previewEngine.renderPreview(
@@ -360,18 +422,21 @@ class UpscaleViewModel(application: Application) : AndroidViewModel(application)
                         outputWidth = result.outputWidth,
                         outputHeight = result.outputHeight,
                         outputFps = result.outputFps,
-                        codecUsed = result.codecUsed
+                        outputBitrateBps = result.outputBitrateBps,
+                        codecUsed = result.codecUsed,
+                        hdrLabel = result.hdrLabel
                     )
                 )
                 refreshCacheSize()
             } catch (_: CancellationException) {
                 ProcessingJobBus.resetToIdle()
             } catch (e: Exception) {
+                AppLogger.error("Preview", "3-second preview failed", e)
                 ProcessingJobBus.publish(
                     ProcessingJobState.Error(
                         title = "Preview failed",
                         message = e.localizedMessage?.takeIf { it.isNotBlank() }
-                            ?: "Could not render the 3-second preview. Try H.264 or 1080p.",
+                            ?: "Could not render the 3-second preview. Check Logs for details.",
                         recoverable = true
                     )
                 )
@@ -390,22 +455,21 @@ class UpscaleViewModel(application: Application) : AndroidViewModel(application)
         val video = state.selectedVideo ?: return
         val caps = state.capabilities ?: DeviceCapabilityInspector.inspect(getApplication())
 
-        // Re-check free storage right before launching
         val (freeBytes, _) = DeviceCapabilityInspector.readStorageBytes(getApplication())
         val check = ChunkPlanner.checkStorage(
             metadata = video,
             tier = state.config.resolutionTier,
             targetFrameRate = state.config.targetFrameRate,
             codec = state.config.codecPreference,
-            availableFreeBytes = freeBytes
+            availableFreeBytes = freeBytes,
+            qualityPreset = state.config.qualityPreset
         )
         _uiState.update { it.copy(storageCheck = check) }
 
         if (!check.hasEnoughSpace) {
+            AppLogger.warn("Storage", "Blocked export: need ${check.requiredFreeBytes / (1024 * 1024)} MB, have ${check.availableFreeBytes / (1024 * 1024)} MB")
             _uiState.update {
-                it.copy(
-                    statusBanner = "Not enough free storage. Free up space or pick a lower resolution / H.265."
-                )
+                it.copy(statusBanner = "Not enough free storage. Lower resolution/quality or free up space.")
             }
             return
         }
@@ -414,7 +478,12 @@ class UpscaleViewModel(application: Application) : AndroidViewModel(application)
         val safeCodec = ChunkPlanner.resolveCodecForTier(caps, safeTier, state.config.codecPreference)
         val effectiveConfig = state.config.copy(resolutionTier = safeTier, codecPreference = safeCodec)
 
-        VideoProcessingService.start(getApplication(), video, effectiveConfig)
+        VideoProcessingService.start(
+            context = getApplication(),
+            metadata = video,
+            config = effectiveConfig,
+            onlineConfig = onlineConfig.value
+        )
     }
 
     fun cancelActiveJob() {
@@ -424,9 +493,7 @@ class UpscaleViewModel(application: Application) : AndroidViewModel(application)
                 previewEngine.cancelActive()
                 ProcessingJobBus.resetToIdle()
             }
-            else -> {
-                VideoProcessingService.cancel(getApplication())
-            }
+            else -> VideoProcessingService.cancel(getApplication())
         }
     }
 
@@ -443,6 +510,7 @@ class UpscaleViewModel(application: Application) : AndroidViewModel(application)
                 thumbnailBitmap = null,
                 targetDimensions = null,
                 storageCheck = null,
+                estimatedBitrateBps = 0L,
                 statusBanner = null,
                 loadError = null
             )
@@ -454,11 +522,12 @@ class UpscaleViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch(Dispatchers.IO) {
             val cache = getApplication<Application>().cacheDir
             cache.listFiles()?.forEach { file ->
-                if (file.name == "previews" || file.name.startsWith("luma_work_")) {
+                if (file.name == "previews" || file.name.startsWith("luma_work_") || file.name.startsWith("cloud_upload_")) {
                     runCatching { file.deleteRecursively() }
                 }
             }
             refreshCacheSize()
+            AppLogger.info("Cache", "Cleared temp preview and chunk cache")
         }
     }
 
@@ -475,13 +544,21 @@ class UpscaleViewModel(application: Application) : AndroidViewModel(application)
             val video = state.selectedVideo ?: return@update state.copy(
                 targetDimensions = null,
                 storageCheck = null,
-                activeChunkCount = 1
+                activeChunkCount = 1,
+                estimatedBitrateBps = 0L
             )
             val dims = ChunkPlanner.computeOutputDimensions(
                 sourceWidth = video.displayWidth,
                 sourceHeight = video.displayHeight,
                 tier = state.config.resolutionTier
             )
+            val fps = ChunkPlanner.resolveEffectiveFps(video.frameRate, state.config.targetFrameRate)
+            val bitrate = ChunkPlanner.estimateVideoBitrateBps(
+                dimensions = dims,
+                fps = fps,
+                codec = state.config.codecPreference,
+                qualityPreset = state.config.qualityPreset
+            ).toLong()
             val freeBytes = state.capabilities?.availableStorageBytes
                 ?: DeviceCapabilityInspector.readStorageBytes(getApplication()).first
             val storage = ChunkPlanner.checkStorage(
@@ -489,7 +566,8 @@ class UpscaleViewModel(application: Application) : AndroidViewModel(application)
                 tier = state.config.resolutionTier,
                 targetFrameRate = state.config.targetFrameRate,
                 codec = state.config.codecPreference,
-                availableFreeBytes = freeBytes
+                availableFreeBytes = freeBytes,
+                qualityPreset = state.config.qualityPreset
             )
             val chunks = ChunkPlanner.buildChunks(
                 durationMs = video.durationMs,
@@ -498,7 +576,8 @@ class UpscaleViewModel(application: Application) : AndroidViewModel(application)
             state.copy(
                 targetDimensions = dims,
                 storageCheck = storage,
-                activeChunkCount = chunks
+                activeChunkCount = chunks,
+                estimatedBitrateBps = bitrate
             )
         }
     }
@@ -506,6 +585,8 @@ class UpscaleViewModel(application: Application) : AndroidViewModel(application)
     override fun onCleared() {
         previewJob?.cancel()
         previewEngine.cancelActive()
+        onlineTester.cancel()
+        networkMonitor.unregister()
         super.onCleared()
     }
 }
